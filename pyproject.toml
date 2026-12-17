@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "levy_pigno_dse"
+version = "0.16.0"
+description = "Structure-Preserving Graph Neural Operators for Heavy-Tailed Dynamic State Estimation and Rare-Event Stability Assessment"
+readme = "README.md"
+license = {text = "MIT"}
+authors = [
+    {name = "Huy Hoang Le", email = "lhhoang@powermore.vn"},
+    {name = "Guang Lin", email = "guanglin@purdue.edu"},
+    {name = "Kim-Anh Nguyen", email = "nkanh@dut.udn.vn"},
+]
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.1.0",
+    "numpy>=1.24.0",
+    "scipy>=1.11.0",
+    "networkx>=3.1",
+    "matplotlib>=3.7.0",
+    "pyyaml>=6.0",
+    "tqdm>=4.66.0",
+]
+
+[project.urls]
+Repository = "https://github.com/HuyHoangLe0201/Levy-PIGNO"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
