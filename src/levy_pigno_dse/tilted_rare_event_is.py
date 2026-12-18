@@ -16,6 +16,7 @@ from .power_grid_levy_sde import (
     compute_pebs_energy_barriers,
     compute_terminal_pmu_observables,
     compute_transient_energy,
+    to_coi_coordinates,
 )
 
 
@@ -70,6 +71,7 @@ class CUEPBigJumpMixtureIS:
         union_cv_tau_span: float = 0.040,
         union_cv_tau_power: float = 0.5,
         coherent_double_cv_tau: float = 0.50,
+        independent_cv_blocks: bool = True,
     ) -> None:
         self.tilted_nu = tilted_nu
         self.scale_multiplier = scale_multiplier
@@ -105,6 +107,7 @@ class CUEPBigJumpMixtureIS:
         self.union_cv_tau_span = union_cv_tau_span
         self.union_cv_tau_power = union_cv_tau_power
         self.coherent_double_cv_tau = coherent_double_cv_tau
+        self.independent_cv_blocks = independent_cv_blocks
 
     @staticmethod
     def _base_tail_exceedance_prob(z_thresh_64: Tensor, nu_base: float, pi_base: float) -> Tensor:
@@ -211,7 +214,8 @@ class CUEPBigJumpMixtureIS:
                 barriers, _ = compute_pebs_energy_barriers(grid)
             v_traj = compute_transient_energy(delta_fut, omega_fut, grid)  # [N, Kf]
             min_barrier = torch.min(barriers)
-            outward = torch.sum((delta_fut - delta_eq.view(1, 1, n_g)) * omega_fut, dim=-1) > 0.0
+            omega_coi = to_coi_coordinates(omega_fut, grid.M)
+            outward = torch.sum(grid.M.view(1, 1, n_g) * (delta_fut - delta_eq.view(1, 1, n_g)) * omega_coi, dim=-1) > 0.0
             exceed_mask = exceed_ang | ((v_traj > min_barrier) & outward)
         else:
             exceed_mask = exceed_ang
@@ -246,7 +250,7 @@ class CUEPBigJumpMixtureIS:
         min_b = torch.min(barriers)
 
         d_curr = x_last_nodes[0, :, 0]
-        w_curr = x_last_nodes[0, :, 1]
+        w_curr = to_coi_coordinates(x_last_nodes[0, :, 1].unsqueeze(0), grid.M).squeeze(0)
         v_curr = compute_transient_energy(d_curr.unsqueeze(0), w_curr.unsqueeze(0), grid).squeeze(0)
         delta_eq = grid.delta_eq if grid.delta_eq is not None else torch.zeros(n_g, device=device, dtype=dtype)
 
@@ -261,18 +265,23 @@ class CUEPBigJumpMixtureIS:
         # Union PEBS + angle-crossing momentum threshold incorporating terminal & restoring-torque drift
         rem_steps = torch.arange(k_f, 0, -1, device=device, dtype=dtype).view(1, k_f)
         k_elapsed = torch.arange(k_f, device=device, dtype=dtype).view(1, k_f)
-        den_kin = torch.clamp(grid.omega_0 * rem_steps * self.dt_pmu, min=1e-4)
+        omega_0 = max(float(grid.omega_0), 1e-6)
+        inv_sqrt_w0 = 1.0 / math.sqrt(omega_0)
+        min_u = 0.08 * inv_sqrt_w0
+        den_kin = torch.clamp(omega_0 * rem_steps * self.dt_pmu, min=1e-4)
         _, p_e_curr = compute_terminal_pmu_observables(d_curr.unsqueeze(0), grid)
         tau_sync = grid.P_m - p_e_curr.squeeze(0) - grid.D * w_curr
         mw_eff = (grid.M * w_curr).unsqueeze(-1) + 0.35 * (k_elapsed * self.dt_pmu) * tau_sync.unsqueeze(-1)
         u_e_pos = torch.clamp(
-            torch.sqrt(2.0 * grid.M.unsqueeze(-1) * dv_pos.unsqueeze(-1) + mw_eff * mw_eff) - mw_eff, min=0.08
+            torch.sqrt(2.0 * grid.M.unsqueeze(-1) * dv_pos.unsqueeze(-1) / omega_0 + mw_eff * mw_eff) - mw_eff,
+            min=min_u,
         )
         u_e_neg = torch.clamp(
-            torch.sqrt(2.0 * grid.M.unsqueeze(-1) * dv_neg.unsqueeze(-1) + mw_eff * mw_eff) + mw_eff, min=0.08
+            torch.sqrt(2.0 * grid.M.unsqueeze(-1) * dv_neg.unsqueeze(-1) / omega_0 + mw_eff * mw_eff) + mw_eff,
+            min=min_u,
         )
-        u_k_pos = torch.clamp((grid.M * da_pos).unsqueeze(-1) / den_kin - mw_eff, min=0.08)
-        u_k_neg = torch.clamp((grid.M * da_neg).unsqueeze(-1) / den_kin + mw_eff, min=0.08)
+        u_k_pos = torch.clamp((grid.M * da_pos).unsqueeze(-1) / den_kin - mw_eff, min=min_u)
+        u_k_neg = torch.clamp((grid.M * da_neg).unsqueeze(-1) / den_kin + mw_eff, min=min_u)
         if self.boundary_mode == "pebs_or_angle":
             u_pos = torch.minimum(u_e_pos, u_k_pos)
             u_neg = torch.minimum(u_e_neg, u_k_neg)
@@ -412,101 +421,32 @@ class CUEPBigJumpMixtureIS:
                 model, grid, x_last_nodes, h_nodes, alpha_hat=alpha_hat, gamma_hat=gamma_hat
             )
             with torch.no_grad():
-                # Stratum-Isolated LHS & Antithetic Rank-0 + Ray-Scaled Hazard-Sorted Kronecker-QMC Rank-{1, 2} Allocation
-                n0 = min(num_is_samples, max(1, math.ceil((1.0 - self.defensive_eta) * num_is_samples)))
-                n_rem = num_is_samples - n0
                 r2_scale = ((4.0 / max(4.0, float(n_g))) ** 0.25) if self.dimension_adaptive_rank2 else 1.0
                 r2_frac_eff = self.rank2_weight_fraction * r2_scale
-                n2 = (
-                    min(n_rem, max(0, int(round(r2_frac_eff * n_rem))))
-                    if (fut_dim >= 2 and n_rem >= 4 and r2_frac_eff > 0.0)
-                    else 0
+                use_two_blocks = (
+                    self.independent_cv_blocks
+                    and (self.analytical_union_cv or self.owen_zhou_cv)
+                    and num_is_samples >= 16
+                    and (num_is_samples % 2 == 0)
                 )
-                n1 = n_rem - n2
-                eta_0_eff = n0 / float(num_is_samples)
-                eta_1_eff = n1 / float(num_is_samples)
-                eta_2_eff = n2 / float(num_is_samples)
 
-                if self.stratum_lhs_background:
-                    def _stratum_lhs_block(n_rows: int) -> Tensor:
-                        if n_rows <= 0:
-                            return torch.empty((0, fut_dim), device=device, dtype=dtype)
-                        if n_rows < 4:
-                            return model.base_dist.sample(
-                                (n_rows, fut_dim), device=device, dtype=dtype, generator=gen
-                            )
-                        rk = torch.argsort(
-                            torch.rand((n_rows, fut_dim), generator=gen, device=device, dtype=dtype), dim=0
-                        )
-                        xi = torch.rand((n_rows, fut_dim), generator=gen, device=device, dtype=dtype)
-                        return model.base_dist.icdf((rk.to(dtype) + xi) / float(n_rows))
+                # Deterministic Rank-1 & Rank-2 ray/pair discrete distributions (shared across independent blocks)
+                ray_probs = torch.cat([pi_flat * rho_pos, pi_flat * (1.0 - rho_pos)], dim=0)
+                ray_probs = ray_probs / torch.clamp(torch.sum(ray_probs), min=1e-12)
+                sort_idx = torch.argsort(ray_probs, descending=True)
+                ray_cdf = torch.cumsum(ray_probs[sort_idx], dim=0)
+                ray_cdf[-1] = 1.0
 
-                    half0 = n0 // 2
-                    if half0 >= 2:
-                        rk0 = torch.argsort(
-                            torch.rand((half0, fut_dim), generator=gen, device=device, dtype=dtype), dim=0
-                        )
-                        xi0 = torch.rand((half0, fut_dim), generator=gen, device=device, dtype=dtype)
-                        mag0 = model.base_dist.icdf(0.5 + 0.5 * (rk0.to(dtype) + xi0) / float(half0))
-                        sgn0 = torch.where(
-                            torch.rand((half0, fut_dim), generator=gen, device=device, dtype=dtype) < 0.5, -1.0, 1.0
-                        ).to(dtype)
-                        zh0 = mag0 * sgn0
-                        rem0 = (
-                            model.base_dist.sample((n0 - 2 * half0, fut_dim), device=device, dtype=dtype, generator=gen)
-                            if n0 > 2 * half0
-                            else torch.empty((0, fut_dim), device=device, dtype=dtype)
-                        )
-                        z0_blk = torch.cat([zh0, -zh0, rem0], dim=0)
-                    else:
-                        z0_blk = model.base_dist.sample((n0, fut_dim), device=device, dtype=dtype, generator=gen)
-                        if half0 > 0:
-                            z0_blk[half0 : 2 * half0] = -z0_blk[:half0]
-                    z_samples = torch.cat(
-                        [z0_blk, _stratum_lhs_block(n1), _stratum_lhs_block(n2)], dim=0
-                    ).unsqueeze(0)
-                else:
-                    z_samples = model.base_dist.sample(
-                        (1, num_is_samples, fut_dim), device=device, dtype=dtype, generator=gen
-                    )
-                    half0 = n0 // 2
-                    if half0 > 0:
-                        z_samples[0, half0 : 2 * half0, :] = -z_samples[0, :half0, :]
-
-                # Rank-1 hazard-sorted 2D Kronecker-QMC ray-radial stratified slice [n0 : n0 + n1]
-                if n1 > 0:
-                    ray_probs = torch.cat([pi_flat * rho_pos, pi_flat * (1.0 - rho_pos)], dim=0)
-                    ray_probs = ray_probs / torch.clamp(torch.sum(ray_probs), min=1e-12)
-                    sort_idx = torch.argsort(ray_probs, descending=True)
-                    ray_cdf = torch.cumsum(ray_probs[sort_idx], dim=0)
-                    ray_cdf[-1] = 1.0
-                    u0_r1 = torch.rand((), generator=gen, device=device, dtype=dtype)
-                    u_grid1 = (torch.arange(n1, device=device, dtype=dtype) + u0_r1) / float(n1)
-                    ray_pos = torch.clamp(torch.searchsorted(ray_cdf, u_grid1, right=False), max=2 * fut_dim - 1)
-                    ray_idx = sort_idx[ray_pos]
-                    choose_pos = ray_idx < fut_dim
-                    comp_idx = ray_idx % fut_dim
-
-                    xi_r1 = float(torch.rand((), generator=gen, device=device, dtype=dtype).item())
-                    phi_inv = (math.sqrt(5.0) - 1.0) / 2.0
-                    u_rad1 = torch.remainder(
-                        xi_r1 + torch.arange(n1, device=device, dtype=torch.float64) * phi_inv, 1.0
-                    )
-                    t_draw = _student_t_icdf(self.tilted_nu, u_rad1).to(dtype=dtype)
-                    jump_vals = torch.where(
-                        choose_pos,
-                        z_s_pos[comp_idx] + sc_pos[comp_idx] * t_draw,
-                        -z_s_neg[comp_idx] + sc_neg[comp_idx] * t_draw,
-                    )
-                    r1_rows = torch.arange(n0, n0 + n1, device=device)
-                    z_samples[0, r1_rows, comp_idx] = jump_vals
-
-                # Rank-2 hazard-sorted 3D Kronecker-QMC 4M-quadrant slice [n0 + n1 : num_is_samples]
                 z_s2_pos = 0.55 * z_s_pos
                 z_s2_neg = 0.55 * z_s_neg
                 sc2_pos = 0.75 * sc_pos
                 sc2_neg = 0.75 * sc_neg
-                if n2 > 0:
+
+                d1_pairs = torch.empty((0,), device=device, dtype=torch.long)
+                d2_pairs = torch.empty((0,), device=device, dtype=torch.long)
+                varpi = torch.empty((0,), device=device, dtype=dtype)
+                m_pairs = 0
+                if fut_dim >= 2 and r2_frac_eff > 0.0:
                     k_top = min(max(8, 2 * n_g), fut_dim) if self.generator_scaled_rank2 else min(8, fut_dim)
                     top_haz = torch.topk(pi_flat, k=k_top).indices
                     p_i, p_j = torch.triu_indices(k_top, k_top, offset=1, device=device)
@@ -522,7 +462,6 @@ class CUEPBigJumpMixtureIS:
                     d1_pairs = cand_d1[top_p_idx]
                     d2_pairs = cand_d2[top_p_idx]
                     varpi = torch.softmax(torch.log(torch.clamp(pair_scores[top_p_idx], min=1e-12)), dim=0)
-
                     rp1 = rho_pos[d1_pairs]
                     rp2 = rho_pos[d2_pairs]
                     quad_probs = (varpi.unsqueeze(-1) * torch.stack(
@@ -533,33 +472,135 @@ class CUEPBigJumpMixtureIS:
                     q_sort = torch.argsort(quad_probs, descending=True)
                     quad_cdf = torch.cumsum(quad_probs[q_sort], dim=0)
                     quad_cdf[-1] = 1.0
-                    u0_r2 = torch.rand((), generator=gen, device=device, dtype=dtype)
-                    u_grid2 = (torch.arange(n2, device=device, dtype=dtype) + u0_r2) / float(n2)
-                    q_pos = torch.clamp(torch.searchsorted(quad_cdf, u_grid2, right=False), max=4 * m_pairs - 1)
-                    quad_idx = q_sort[q_pos]
-                    pair_sel = quad_idx // 4
-                    rem_q = quad_idx % 4
-                    sel_d1 = d1_pairs[pair_sel]
-                    sel_d2 = d2_pairs[pair_sel]
-                    c2_1 = (rem_q == 0) | (rem_q == 1)
-                    c2_2 = (rem_q == 0) | (rem_q == 2)
 
-                    xi_2a = float(torch.rand((), generator=gen, device=device, dtype=dtype).item())
-                    xi_2b = float(torch.rand((), generator=gen, device=device, dtype=dtype).item())
-                    idx2 = torch.arange(n2, device=device, dtype=torch.float64)
-                    u_rad2a = torch.remainder(xi_2a + idx2 * (math.sqrt(2.0) - 1.0), 1.0)
-                    u_rad2b = torch.remainder(xi_2b + idx2 * (math.sqrt(3.0) - 1.0), 1.0)
-                    t_draw2_a = _student_t_icdf(self.tilted_nu, u_rad2a).to(dtype=dtype)
-                    t_draw2_b = _student_t_icdf(self.tilted_nu, u_rad2b).to(dtype=dtype)
-                    jump2_1 = torch.where(
-                        c2_1, z_s2_pos[sel_d1] + sc2_pos[sel_d1] * t_draw2_a, -z_s2_neg[sel_d1] + sc2_neg[sel_d1] * t_draw2_a
+                def _stratum_lhs_block(n_rows: int) -> Tensor:
+                    if n_rows <= 0:
+                        return torch.empty((0, fut_dim), device=device, dtype=dtype)
+                    if n_rows < 4:
+                        return model.base_dist.sample(
+                            (n_rows, fut_dim), device=device, dtype=dtype, generator=gen
+                        )
+                    rk = torch.argsort(
+                        torch.rand((n_rows, fut_dim), generator=gen, device=device, dtype=dtype), dim=0
                     )
-                    jump2_2 = torch.where(
-                        c2_2, z_s2_pos[sel_d2] + sc2_pos[sel_d2] * t_draw2_b, -z_s2_neg[sel_d2] + sc2_neg[sel_d2] * t_draw2_b
+                    xi = torch.rand((n_rows, fut_dim), generator=gen, device=device, dtype=dtype)
+                    return model.base_dist.icdf((rk.to(dtype) + xi) / float(n_rows))
+
+                def _sample_bjp_block(n_blk: int, n0_b: int, n1_b: int, n2_b: int) -> Tensor:
+                    if self.stratum_lhs_background:
+                        half0_b = n0_b // 2
+                        if half0_b >= 2:
+                            rk0 = torch.argsort(
+                                torch.rand((half0_b, fut_dim), generator=gen, device=device, dtype=dtype), dim=0
+                            )
+                            xi0 = torch.rand((half0_b, fut_dim), generator=gen, device=device, dtype=dtype)
+                            mag0 = model.base_dist.icdf(0.5 + 0.5 * (rk0.to(dtype) + xi0) / float(half0_b))
+                            sgn0 = torch.where(
+                                torch.rand((half0_b, fut_dim), generator=gen, device=device, dtype=dtype) < 0.5, -1.0, 1.0
+                            ).to(dtype)
+                            zh0 = mag0 * sgn0
+                            rem0 = (
+                                model.base_dist.sample((n0_b - 2 * half0_b, fut_dim), device=device, dtype=dtype, generator=gen)
+                                if n0_b > 2 * half0_b
+                                else torch.empty((0, fut_dim), device=device, dtype=dtype)
+                            )
+                            z0_blk = torch.cat([zh0, -zh0, rem0], dim=0)
+                        else:
+                            z0_blk = model.base_dist.sample((n0_b, fut_dim), device=device, dtype=dtype, generator=gen)
+                            if half0_b > 0:
+                                z0_blk[half0_b : 2 * half0_b] = -z0_blk[:half0_b]
+                        z_blk = torch.cat(
+                            [z0_blk, _stratum_lhs_block(n1_b), _stratum_lhs_block(n2_b)], dim=0
+                        )
+                    else:
+                        z_blk = model.base_dist.sample(
+                            (n_blk, fut_dim), device=device, dtype=dtype, generator=gen
+                        )
+                        half0_b = n0_b // 2
+                        if half0_b > 0:
+                            z_blk[half0_b : 2 * half0_b, :] = -z_blk[:half0_b, :]
+
+                    if n1_b > 0:
+                        u0_r1 = torch.rand((), generator=gen, device=device, dtype=dtype)
+                        u_grid1 = (torch.arange(n1_b, device=device, dtype=dtype) + u0_r1) / float(n1_b)
+                        ray_pos = torch.clamp(torch.searchsorted(ray_cdf, u_grid1, right=False), max=2 * fut_dim - 1)
+                        ray_idx = sort_idx[ray_pos]
+                        choose_pos = ray_idx < fut_dim
+                        comp_idx = ray_idx % fut_dim
+
+                        xi_r1 = float(torch.rand((), generator=gen, device=device, dtype=dtype).item())
+                        phi_inv = (math.sqrt(5.0) - 1.0) / 2.0
+                        u_rad1 = torch.remainder(
+                            xi_r1 + torch.arange(n1_b, device=device, dtype=torch.float64) * phi_inv, 1.0
+                        )
+                        t_draw = _student_t_icdf(self.tilted_nu, u_rad1).to(dtype=dtype)
+                        jump_vals = torch.where(
+                            choose_pos,
+                            z_s_pos[comp_idx] + sc_pos[comp_idx] * t_draw,
+                            -z_s_neg[comp_idx] + sc_neg[comp_idx] * t_draw,
+                        )
+                        r1_rows = torch.arange(n0_b, n0_b + n1_b, device=device)
+                        z_blk[r1_rows, comp_idx] = jump_vals
+
+                    if n2_b > 0 and m_pairs > 0:
+                        u0_r2 = torch.rand((), generator=gen, device=device, dtype=dtype)
+                        u_grid2 = (torch.arange(n2_b, device=device, dtype=dtype) + u0_r2) / float(n2_b)
+                        q_pos = torch.clamp(torch.searchsorted(quad_cdf, u_grid2, right=False), max=4 * m_pairs - 1)
+                        quad_idx = q_sort[q_pos]
+                        pair_sel = quad_idx // 4
+                        rem_q = quad_idx % 4
+                        sel_d1 = d1_pairs[pair_sel]
+                        sel_d2 = d2_pairs[pair_sel]
+                        c2_1 = (rem_q == 0) | (rem_q == 1)
+                        c2_2 = (rem_q == 0) | (rem_q == 2)
+
+                        xi_2a = float(torch.rand((), generator=gen, device=device, dtype=dtype).item())
+                        xi_2b = float(torch.rand((), generator=gen, device=device, dtype=dtype).item())
+                        idx2 = torch.arange(n2_b, device=device, dtype=torch.float64)
+                        u_rad2a = torch.remainder(xi_2a + idx2 * (math.sqrt(2.0) - 1.0), 1.0)
+                        u_rad2b = torch.remainder(xi_2b + idx2 * (math.sqrt(3.0) - 1.0), 1.0)
+                        t_draw2_a = _student_t_icdf(self.tilted_nu, u_rad2a).to(dtype=dtype)
+                        t_draw2_b = _student_t_icdf(self.tilted_nu, u_rad2b).to(dtype=dtype)
+                        jump2_1 = torch.where(
+                            c2_1, z_s2_pos[sel_d1] + sc2_pos[sel_d1] * t_draw2_a, -z_s2_neg[sel_d1] + sc2_neg[sel_d1] * t_draw2_a
+                        )
+                        jump2_2 = torch.where(
+                            c2_2, z_s2_pos[sel_d2] + sc2_pos[sel_d2] * t_draw2_b, -z_s2_neg[sel_d2] + sc2_neg[sel_d2] * t_draw2_b
+                        )
+                        r2_rows = torch.arange(n0_b + n1_b, n_blk, device=device)
+                        z_blk[r2_rows, sel_d1] = jump2_1
+                        z_blk[r2_rows, sel_d2] = jump2_2
+                    return z_blk
+
+                if use_two_blocks:
+                    n_blk = num_is_samples // 2
+                    n0 = min(n_blk, max(1, math.ceil((1.0 - self.defensive_eta) * n_blk)))
+                    n_rem_b = n_blk - n0
+                    n2 = (
+                        min(n_rem_b, max(0, int(round(r2_frac_eff * n_rem_b))))
+                        if (fut_dim >= 2 and n_rem_b >= 4 and r2_frac_eff > 0.0)
+                        else 0
                     )
-                    r2_rows = torch.arange(n0 + n1, num_is_samples, device=device)
-                    z_samples[0, r2_rows, sel_d1] = jump2_1
-                    z_samples[0, r2_rows, sel_d2] = jump2_2
+                    n1 = n_rem_b - n2
+                    eta_0_eff = n0 / float(n_blk)
+                    eta_1_eff = n1 / float(n_blk)
+                    eta_2_eff = n2 / float(n_blk)
+                    z_blk_a = _sample_bjp_block(n_blk, n0, n1, n2)
+                    z_blk_b = _sample_bjp_block(n_blk, n0, n1, n2)
+                    z_samples = torch.cat([z_blk_a, z_blk_b], dim=0).unsqueeze(0)
+                else:
+                    n0 = min(num_is_samples, max(1, math.ceil((1.0 - self.defensive_eta) * num_is_samples)))
+                    n_rem = num_is_samples - n0
+                    n2 = (
+                        min(n_rem, max(0, int(round(r2_frac_eff * n_rem))))
+                        if (fut_dim >= 2 and n_rem >= 4 and r2_frac_eff > 0.0)
+                        else 0
+                    )
+                    n1 = n_rem - n2
+                    eta_0_eff = n0 / float(num_is_samples)
+                    eta_1_eff = n1 / float(num_is_samples)
+                    eta_2_eff = n2 / float(num_is_samples)
+                    z_samples = _sample_bjp_block(num_is_samples, n0, n1, n2).unsqueeze(0)
 
                 # Exact vectorized Stratified Rank-{0, 1, 2} mixture likelihood ratio
                 z_mat = z_samples.squeeze(0)  # [N_IS, D]
@@ -640,22 +681,29 @@ class CUEPBigJumpMixtureIS:
 
         with torch.no_grad():
             prod_ew = is_event * weights
+            p_instab_est_untruncated = torch.mean(prod_ew)
+            truncation_triggered = False
             if self.mode == "bjp_mixture" and (self.analytical_union_cv or self.owen_zhou_cv) and num_is_samples >= 8:
-                # Antithetic-pair-locked 2-fold stratified cross-fitted control variate
-                half0_cv = n0 // 2
-                r0_a = [x for j in range(0, half0_cv, 2) for x in (j, j + half0_cv)]
-                r0_b = [x for j in range(1, half0_cv, 2) for x in (j, j + half0_cv)]
-                if n0 > 2 * half0_cv:
-                    (r0_b if len(r0_b) < len(r0_a) else r0_a).append(2 * half0_cv)
-                idx_a = torch.tensor(
-                    r0_a + list(range(n0, num_is_samples, 2)), device=device, dtype=torch.long
-                )
-                idx_b = torch.tensor(
-                    r0_b + list(range(n0 + 1, num_is_samples, 2)), device=device, dtype=torch.long
-                )
+                if use_two_blocks:
+                    n_blk = num_is_samples // 2
+                    idx_a = torch.arange(0, n_blk, device=device, dtype=torch.long)
+                    idx_b = torch.arange(n_blk, num_is_samples, device=device, dtype=torch.long)
+                else:
+                    # Legacy single-block antithetic-pair-locked 2-fold stratified partition
+                    half0_cv = n0 // 2
+                    r0_a = [x for j in range(0, half0_cv, 2) for x in (j, j + half0_cv)]
+                    r0_b = [x for j in range(1, half0_cv, 2) for x in (j, j + half0_cv)]
+                    if n0 > 2 * half0_cv:
+                        (r0_b if len(r0_b) < len(r0_a) else r0_a).append(2 * half0_cv)
+                    idx_a = torch.tensor(
+                        r0_a + list(range(n0, num_is_samples, 2)), device=device, dtype=torch.long
+                    )
+                    idx_b = torch.tensor(
+                        r0_b + list(range(n0 + 1, num_is_samples, 2)), device=device, dtype=torch.long
+                    )
                 ew64 = prod_ew.to(torch.float64)
                 if len(idx_a) >= 2 and len(idx_b) >= 2:
-                    if self.analytical_union_cv and abs(float(self.shift_step)) > 1e-6:
+                    if self.analytical_union_cv and float(self.shift_step) > 1e-6:
                         eff_shift = (
                             self.shift_step * ((4.0 / max(4.0, float(n_g))) ** self.shift_dim_exponent)
                             if self.dimension_adaptive_shift
@@ -665,11 +713,14 @@ class CUEPBigJumpMixtureIS:
                         z_crit_n64 = z_s_neg.to(torch.float64) / max(float(eff_shift), 1e-6)
                         z_mat64 = z_mat.to(torch.float64)
                         if self.coherent_double_union_cv:
-                            tau1 = max(
-                                float(self.union_cv_tau_base)
-                                + float(self.union_cv_tau_span)
-                                * ((max(0.0, float(n_g) - 4.0) / 12.0) ** float(self.union_cv_tau_power)),
-                                0.1,
+                            tau1 = min(
+                                0.99,
+                                max(
+                                    float(self.union_cv_tau_base)
+                                    + float(self.union_cv_tau_span)
+                                    * ((max(0.0, float(n_g) - 4.0) / 12.0) ** float(self.union_cv_tau_power)),
+                                    0.1,
+                                ),
                             )
                             tau2 = max(float(self.coherent_double_cv_tau), 0.1)
                             zcp_2d = z_crit_p64.view(n_g, model.k_fut)
@@ -724,13 +775,18 @@ class CUEPBigJumpMixtureIS:
                     adj = ew64.clone()
                     adj[idx_a] = ew64[idx_a] - beta_a * cv_vec[idx_a]
                     adj[idx_b] = ew64[idx_b] - beta_b * cv_vec[idx_b]
-                    p_instab_est = torch.clamp(torch.mean(adj), min=0.0).to(dtype)
+                    raw_mean = torch.mean(adj)
+                    truncation_triggered = bool((raw_mean < 0.0).item())
+                    p_instab_est_untruncated = raw_mean.to(dtype)
+                    p_instab_est = torch.clamp(raw_mean, min=0.0).to(dtype)
                     std_err = (torch.std(adj, unbiased=False) / math.sqrt(max(1, num_is_samples))).to(dtype)
                 else:
                     p_instab_est = torch.mean(prod_ew)
+                    p_instab_est_untruncated = p_instab_est
                     std_err = torch.std(prod_ew, unbiased=False) / math.sqrt(max(1, num_is_samples))
             else:
                 p_instab_est = torch.mean(prod_ew)
+                p_instab_est_untruncated = p_instab_est
                 std_err = torch.std(prod_ew, unbiased=False) / math.sqrt(max(1, num_is_samples))
             ess = (torch.sum(weights) ** 2) / torch.clamp(torch.sum(weights ** 2), min=1e-12)
             event_mass = torch.sum(prod_ew)
@@ -742,6 +798,8 @@ class CUEPBigJumpMixtureIS:
 
         return {
             "p_instab_est": p_instab_est,
+            "p_instab_est_untruncated": p_instab_est_untruncated,
+            "truncation_triggered": truncation_triggered,
             "std_err": std_err,
             "expected_time_to_boundary": expected_tau,
             "tau_bdry_samples": tau_bdry,
@@ -777,11 +835,18 @@ class CUEPBigJumpMixtureIS:
             ess_list.append(res_s["ess"])
             wmax_list.append(res_s["max_weight"])
             tau_list.append(res_s["expected_time_to_boundary"])
+        p_stack = torch.stack(p_list)
+        tau_stack = torch.stack(tau_list)
+        p_sum = torch.sum(p_stack)
+        if float(p_sum.item()) > 1e-12:
+            mean_tau = torch.sum(p_stack * tau_stack) / p_sum
+        else:
+            mean_tau = p_sum.new_tensor(float(model.k_fut) * self.dt_pmu)
         return {
-            "p_instab_marginal": torch.mean(torch.stack(p_list)),
+            "p_instab_marginal": torch.mean(p_stack),
             "mean_ess_per_post": torch.mean(torch.stack(ess_list)),
             "max_weight": torch.max(torch.stack(wmax_list)),
-            "mean_tau_bdry": torch.mean(torch.stack(tau_list)),
+            "mean_tau_bdry": mean_tau,
         }
 
 

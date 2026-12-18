@@ -25,5 +25,6 @@ results/
 GEMINI.md
 proposal.md
 research_gap.md
+model_response_*.md
 *.pdf
 *.docx

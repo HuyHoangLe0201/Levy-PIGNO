@@ -56,7 +56,7 @@ model:
   laplace_zs_harmonic_weight: 2.50
   laplace_equipartition_prior: true
   laplace_homotopy_thresh: 0.35
-  laplace_self_cal_shift_deadzone: 0.175
+  laplace_self_cal_shift_deadzone: 0.22
   laplace_self_cal_shift_scale: 0.035
   laplace_self_cal_dirichlet_weight: 0.025
   laplace_self_cal_reg_weight: 0.005
@@ -112,7 +112,7 @@ training:
   fisher_precision_m_step: true
   zero_waste_forecast_lk_guard: true
   cms_dispersion_matched_prior: true
-  pivot_attenuation: 0.96
+  pivot_attenuation: 1.0
   levy_head_lr_multiplier: 1.8
 
 rare_event_is:

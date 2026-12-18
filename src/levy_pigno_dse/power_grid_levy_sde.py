@@ -10,17 +10,20 @@ import torch
 from torch import Tensor
 
 
+OMEGA_0_60HZ: float = 2.0 * math.pi * 60.0
+
+
 @dataclass
 class PowerGridParameters:
     """Parameters of a synchronous generator + physical transmission bus network (DAE + Kron view)."""
 
-    M: Tensor                        # [Ng] inertia constants
-    D: Tensor                        # [Ng] damping coefficients
-    P_m: Tensor                      # [Ng] mechanical power input
-    E: Tensor                        # [Ng] internal transient EMF magnitude E'_i
+    M: Tensor                        # [Ng] inertia constants (s, M_i = 2 H_i)
+    D: Tensor                        # [Ng] damping coefficients (p.u.)
+    P_m: Tensor                      # [Ng] mechanical power input (p.u.)
+    E: Tensor                        # [Ng] internal transient EMF magnitude E'_i (p.u.)
     G: Tensor                        # [Ng, Ng] exact Kron-reduced conductance (for TEF / compatibility)
     B: Tensor                        # [Ng, Ng] exact Kron-reduced susceptance
-    omega_0: float = 1.0             # angular speed scale (1.0 in p.u. time or 2*pi*60)
+    omega_0: float = OMEGA_0_60HZ    # synchronous base angular frequency (rad/s, 2*pi*60 on 60 Hz grid)
     delta_eq: Optional[Tensor] = None
     # Full physical DAE fields
     x_d_prime: Optional[Tensor] = None      # [Ng] transient reactance
@@ -537,7 +540,7 @@ def compute_irl_dae_laplace_anchor(
     mismatch_infl_weight: float = 1.0,
     residual_noise_floor: float = 0.0135,
     spectral_pass2: bool = False,
-    pass2_cal_sigma_0: float = 0.75,
+    pass2_cal_sigma_0: float = 0.35,
     pass2_cal_fisher_ref: float = 4.0,
     zs_harmonic_weight: float = 2.50,
     equipartition_prior: bool = True,
@@ -548,6 +551,7 @@ def compute_irl_dae_laplace_anchor(
     self_cal_reg_weight: float = 0.005,
     self_cal_iters: int = 8,
     bdry_inertia_cap: Optional[float] = None,
+    cov_use_pass2_infl: bool = False,
 ) -> Tuple[Tensor, ...]:
     """2-pass Fast-Decoupled Resolvent Spectral-Fisher Local-GN Cauchy-IRLS Kirchhoff Laplace Smoother (zero hidden labels).
 
@@ -851,10 +855,14 @@ def compute_irl_dae_laplace_anchor(
         if same_cov_w and not spectral_pass2:
             lambda_cov = lambda_2
         else:
+            cov_obs_eff = cov_obs_blocks
+            if cov_use_pass2_infl and spectral_pass2:
+                infl_ratio = (sigma_y ** 2) / torch.clamp(sy2_sq, min=sigma_y ** 2).view(bsz, 1, 1, 1)
+                cov_obs_eff = cov_obs_blocks * infl_ratio
             lambda_cov = (swing_gram_w + cov_reg_mat).clone()
             lambda_cov_view = lambda_cov.view(bsz, t_len, n_g, t_len, n_g)
             lambda_cov_view[b_idx, t_idx_2d, :, t_idx_2d, :] = (
-                lambda_cov_view[b_idx, t_idx_2d, :, t_idx_2d, :] + cov_obs_blocks
+                lambda_cov_view[b_idx, t_idx_2d, :, t_idx_2d, :] + cov_obs_eff
             )
         cov_2 = _spd_inv_f64(lambda_cov)
         cov_4d = cov_2.view(bsz, t_len, n_g, t_len, n_g)
@@ -915,6 +923,7 @@ def compute_irl_dae_laplace_anchor(
                     homotopy_thresh=homotopy_thresh,
                     self_cal_shift_deadzone=0.0,
                     bdry_inertia_cap=bdry_inertia_cap,
+                    cov_use_pass2_infl=cov_use_pass2_infl,
                 )
                 da_list.append(da_b)
                 wa_list.append(wa_b)
@@ -967,14 +976,19 @@ def electrical_power(delta: Tensor, E: Tensor, G: Tensor, B: Tensor) -> Tensor:
 def compute_transient_energy(
     delta_coi: Tensor, omega: Tensor, grid: PowerGridParameters
 ) -> Tensor:
-    """Compute multi-machine Lyapunov Transient Energy Function V_TEF(delta_coi, omega)."""
+    """Compute COI-invariant multi-machine Lyapunov Transient Energy Function V_TEF(delta_coi, omega_coi)."""
     delta_eq = grid.delta_eq if grid.delta_eq is not None else torch.zeros_like(grid.M)
-    ke = 0.5 * torch.sum(grid.M * (omega ** 2), dim=-1)
-    pe_mech = -torch.sum(grid.P_m * (delta_coi - delta_eq), dim=-1)
+    omega_coi = to_coi_coordinates(omega, grid.M)
+    ke = 0.5 * grid.omega_0 * torch.sum(grid.M * (omega_coi ** 2), dim=-1)
 
     diff = delta_coi.unsqueeze(-1) - delta_coi.unsqueeze(-2)
     diff_eq = delta_eq.unsqueeze(-1) - delta_eq.unsqueeze(-2)
     e_prod = grid.E.unsqueeze(-1) * grid.E.unsqueeze(-2)
+    # Lossless-consistent injections P_i^B := sum_j E_i E_j B_ij sin(delta_eq,i - delta_eq,j): with transfer
+    # conductances neglected, these balance the synchronizing terms exactly, so V(delta_eq) = 0 and
+    # grad V(delta_eq) = 0 (stationary Lyapunov candidate) on every grid.
+    p_sync_eq = torch.sum(e_prod * grid.B * torch.sin(diff_eq), dim=-1)
+    pe_mech = -torch.sum(p_sync_eq * (delta_coi - delta_eq), dim=-1)
     triu = torch.triu(torch.ones_like(grid.B), diagonal=1)
     pe_mag = -torch.sum(
         triu * e_prod * grid.B * (torch.cos(diff) - torch.cos(diff_eq)), dim=(-1, -2)
@@ -1136,18 +1150,20 @@ def _parity_clean_pmu_windows(
 
     spatial_penalty = torch.zeros_like(y_pmu)
     if grid.G_bus is not None and grid.B_bus is not None and n_c >= 4:
+        mask_bus = torch.amin(mask, dim=-1)
         adj = ((grid.G_bus.abs() + grid.B_bus.abs()) > 1e-6).to(dtype)
-        bus_avail = ((mask > 0.5) | has_any_lr).squeeze(-1).to(dtype)
+        bus_avail = torch.amin((mask > 0.5) | has_any_lr, dim=-1).to(dtype)
         deg = adj.sum(dim=-1).clamp(min=1.0)
         full_star = (torch.matmul(bus_avail, adj.T) >= deg - 0.5).to(dtype)
 
-        v_est = torch.where(mask > 0.5, y_pmu[..., :2], ref_mid[..., :2])
+        mask_v = mask[..., :2] if mask.shape[-1] >= 2 else mask
+        v_est = torch.where(mask_v > 0.5, y_pmu[..., :2], ref_mid[..., :2])
         v_re, v_im = v_est[..., 0], v_est[..., 1]
         i_re = torch.matmul(v_re, grid.G_bus.T) - torch.matmul(v_im, grid.B_bus.T)
         i_im = torch.matmul(v_re, grid.B_bus.T) + torch.matmul(v_im, grid.G_bus.T)
         p_kcl = v_re * i_re + v_im * i_im
         q_kcl = v_im * i_re - v_re * i_im
-        act = full_star * mask.squeeze(-1)
+        act = full_star * mask_bus
         spatial_penalty[..., 2] = 0.25 * ((y_pmu[..., 2] - p_kcl) ** 2) * act
         spatial_penalty[..., 3] = 0.25 * ((y_pmu[..., 3] - q_kcl) ** 2) * act
 
@@ -1173,6 +1189,8 @@ def calibrate_kirchhoff_grid_label_free(
     dynamic_blend: float = 0.75,
     dt: float = 0.02,
     deinject_ibr: bool = False,
+    active_p_weight: float = 1.0,
+    stage2_active_p_weight: float = 0.50,
 ) -> PowerGridParameters:
     """Calibrate equilibrium angles & P_m via 2-stage Fast-Decoupled Total-Dirichlet + Dynamic-Trajectory Refinement (zero hidden labels)."""
     if grid.Z_aug_re is None:
@@ -1242,7 +1260,7 @@ def calibrate_kirchhoff_grid_label_free(
         eye_g = torch.eye(n_g, device=device, dtype=dtype)
         if n_ch == 4:
             ch_w = torch.tensor(
-                [1.0, 1.0, 1.0, reactive_q_weight], device=device, dtype=dtype
+                [1.0, 1.0, active_p_weight, reactive_q_weight], device=device, dtype=dtype
             ).view(1, 4)
             sqrt_m = torch.sqrt(m_bar * ch_w).reshape(-1, 1).to(torch.float64)
         else:
@@ -1307,7 +1325,7 @@ def calibrate_kirchhoff_grid_label_free(
                 gate_cal,
                 out_grid,
                 dt=dt,
-                active_p_weight=0.50,
+                active_p_weight=stage2_active_p_weight,
                 reactive_q_weight=0.0,
                 spectral_pass2=False,
             )
@@ -1321,6 +1339,51 @@ def calibrate_kirchhoff_grid_label_free(
         out_grid.pebs_barriers = barriers
         out_grid.pebs_crit_angles = crit
         return out_grid
+
+
+def _solve_coi_equilibrium(
+    delta_init: Optional[Tensor],
+    p_m: Tensor,
+    E: Tensor,
+    G: Tensor,
+    B: Tensor,
+    M: Tensor,
+    iters: int = 30,
+    tol: float = 1e-12,
+) -> Tensor:
+    """Newton solve of the COI-frame stable equilibrium P_m - P_e(delta) - (M / M_T) 1^T (P_m - P_e) = 0.
+
+    The common COI acceleration is removed, so the solution exists for lossy reduced networks with fixed P_m.
+    """
+    dtype = M.dtype
+    m64, e64, g64, b64, pm64 = (t.to(torch.float64) for t in (M, E, G, B, p_m))
+    n_g = m64.shape[0]
+    d = (delta_init if delta_init is not None else torch.zeros_like(M)).to(torch.float64)
+    d = to_coi_coordinates(d.unsqueeze(0), m64).squeeze(0)
+    q = coi_null_basis_f64(m64)
+    w = m64 / torch.sum(m64)
+
+    def _resid(dd: Tensor) -> Tensor:
+        f = pm64 - electrical_power(dd, e64, g64, b64)
+        return q.T @ (f - w * torch.sum(f))
+
+    for _ in range(iters):
+        r = _resid(d)
+        if float(torch.max(torch.abs(r))) < tol:
+            break
+        jac = torch.autograd.functional.jacobian(lambda s: _resid(d + q @ s), torch.zeros(n_g - 1, dtype=torch.float64))
+        step = torch.linalg.solve(jac, -r)
+        d = to_coi_coordinates((d + q @ step).unsqueeze(0), m64).squeeze(0)
+    return d.to(dtype)
+
+
+def coi_null_basis_f64(M: Tensor) -> Tensor:
+    """Orthonormal basis [Ng, Ng-1] of {x : M^T x = 0} in float64."""
+    m64 = M.to(torch.float64)
+    m_unit = (m64 / torch.linalg.vector_norm(m64)).unsqueeze(-1)
+    proj = torch.eye(m64.shape[0], dtype=torch.float64) - m_unit @ m_unit.T
+    _, vecs = torch.linalg.eigh(proj)
+    return vecs[:, 1:]
 
 
 def drop_transmission_line(
@@ -1348,6 +1411,7 @@ def drop_transmission_line(
     g_l, b_l, g_bus, b_bus, z_re, z_im, g_red, b_red = _finalize_network_matrices(
         g_line, b_line, grid.y_shunt_re, grid.y_shunt_im, grid.gen_buses, grid.x_d_prime
     )
+    delta_post = _solve_coi_equilibrium(grid.delta_eq, grid.P_m, grid.E, g_red, b_red, grid.M)
     out_grid = PowerGridParameters(
         M=grid.M,
         D=grid.D,
@@ -1356,7 +1420,7 @@ def drop_transmission_line(
         G=g_red,
         B=b_red,
         omega_0=grid.omega_0,
-        delta_eq=grid.delta_eq,
+        delta_eq=delta_post,
         x_d_prime=grid.x_d_prime,
         gen_buses=grid.gen_buses,
         ibr_buses=grid.ibr_buses,
@@ -1387,7 +1451,7 @@ def _build_grid_from_spec(
     y_shunt_re: Tensor,
     y_shunt_im: Tensor,
     delta_raw: Tensor,
-    omega_0: float = 1.0,
+    omega_0: float = OMEGA_0_60HZ,
 ) -> PowerGridParameters:
     device, dtype = M.device, M.dtype
     g_l, b_l, g_bus, b_bus, z_re, z_im, g_red, b_red = _build_admittance_and_kron(
@@ -1424,7 +1488,9 @@ def _build_grid_from_spec(
 
 
 def build_kundur_4machine_grid(
-    device: Optional[torch.device] = None, dtype: torch.dtype = torch.float32
+    device: Optional[torch.device] = None,
+    dtype: torch.dtype = torch.float32,
+    omega_0: float = OMEGA_0_60HZ,
 ) -> PowerGridParameters:
     """Build Kundur Two-Area 4-Machine 11-Bus physical DAE transmission grid with IBR buses."""
     M = torch.tensor([13.0, 13.0, 12.35, 12.35], device=device, dtype=dtype)
@@ -1447,12 +1513,14 @@ def build_kundur_4machine_grid(
     y_shunt_im = torch.full((n_b,), -0.05, device=device, dtype=dtype)
     delta_raw = torch.tensor([0.18, 0.12, -0.15, -0.15], device=device, dtype=dtype)
     return _build_grid_from_spec(
-        M, D, E, x_d_prime, n_b, gen_buses, ibr_buses, edges, y_shunt_re, y_shunt_im, delta_raw
+        M, D, E, x_d_prime, n_b, gen_buses, ibr_buses, edges, y_shunt_re, y_shunt_im, delta_raw, omega_0=omega_0
     )
 
 
 def build_ieee39_10machine_grid(
-    device: Optional[torch.device] = None, dtype: torch.dtype = torch.float32
+    device: Optional[torch.device] = None,
+    dtype: torch.dtype = torch.float32,
+    omega_0: float = OMEGA_0_60HZ,
 ) -> PowerGridParameters:
     """Build IEEE 39-Bus 10-Machine New England physical DAE transmission grid with IBR buses."""
     M = torch.tensor([42.0, 30.3, 35.8, 28.6, 26.0, 34.8, 26.4, 24.3, 34.5, 100.0], device=device, dtype=dtype)
@@ -1482,12 +1550,14 @@ def build_ieee39_10machine_grid(
     y_shunt_im = torch.full((n_b,), -0.03, device=device, dtype=dtype)
     delta_raw = torch.tensor([0.22, 0.18, 0.14, -0.08, -0.14, -0.10, -0.12, 0.06, 0.02, -0.18], device=device, dtype=dtype)
     return _build_grid_from_spec(
-        M, D, E, x_d_prime, n_b, gen_buses, ibr_buses, edges, y_shunt_re, y_shunt_im, delta_raw
+        M, D, E, x_d_prime, n_b, gen_buses, ibr_buses, edges, y_shunt_re, y_shunt_im, delta_raw, omega_0=omega_0
     )
 
 
 def build_ieee68_16machine_grid(
-    device: Optional[torch.device] = None, dtype: torch.dtype = torch.float32
+    device: Optional[torch.device] = None,
+    dtype: torch.dtype = torch.float32,
+    omega_0: float = OMEGA_0_60HZ,
 ) -> PowerGridParameters:
     """Build IEEE 68-Bus 16-Machine NETS-NYPS physical DAE transmission grid with IBR buses."""
     M = torch.tensor(
@@ -1521,7 +1591,159 @@ def build_ieee68_16machine_grid(
     y_shunt_im = torch.full((n_b,), -0.02, device=device, dtype=dtype)
     delta_raw = torch.linspace(0.20, -0.20, 16, device=device, dtype=dtype)
     return _build_grid_from_spec(
-        M, D, E, x_d_prime, n_b, gen_buses, ibr_buses, edges, y_shunt_re, y_shunt_im, delta_raw
+        M, D, E, x_d_prime, n_b, gen_buses, ibr_buses, edges, y_shunt_re, y_shunt_im, delta_raw, omega_0=omega_0
+    )
+
+
+def _build_grid_from_andes_case(
+    case_path: str,
+    num_ibr_buses: int = 8,
+    include_genrou: bool = False,
+    device: Optional[torch.device] = None,
+    dtype: torch.dtype = torch.float32,
+    omega_0: float = OMEGA_0_60HZ,
+) -> PowerGridParameters:
+    """Build full Kirchhoff DAE + Kron-reduced grid directly from an ANDES solved power-flow/TDS case."""
+    import andes
+    import kvxopt
+    import numpy as np
+
+    andes.config_logger(stream_level=40)
+    ss = andes.load(andes.get_case(case_path), setup=True, no_output=True)
+    if not ss.PFlow.run():
+        raise RuntimeError(f"ANDES power flow failed to converge for {case_path}.")
+    ss.TDS.init()
+
+    n_b = int(ss.Bus.n)
+    bus_map = {int(b): i for i, b in enumerate(ss.Bus.idx.v)}
+    y_lines_only = np.array(kvxopt.matrix(ss.Line.build_ybus()), dtype=np.complex128)
+
+    shunt_y = np.zeros(n_b, dtype=np.complex128)
+    if ss.Shunt.n > 0:
+        for b, u, g, b_s in zip(ss.Shunt.bus.v, ss.Shunt.u.v, ss.Shunt.g.v, ss.Shunt.b.v):
+            if float(u) > 0.0:
+                shunt_y[bus_map[int(b)]] += float(g) + 1j * float(b_s)
+
+    v_bus = ss.Bus.v.v * np.exp(1j * ss.Bus.a.v)
+    pq_load_p = np.zeros(n_b, dtype=np.float64)
+    if ss.PQ.n > 0:
+        for b, u, p0, q0 in zip(ss.PQ.bus.v, ss.PQ.u.v, ss.PQ.Ppf.v, ss.PQ.Qpf.v):
+            if float(u) > 0.0:
+                bi = bus_map[int(b)]
+                v2 = max(1e-6, float(np.abs(v_bus[bi]) ** 2))
+                shunt_y[bi] += (float(p0) - 1j * float(q0)) / v2
+                pq_load_p[bi] += abs(float(p0))
+
+    y_tot = y_lines_only + np.diag(shunt_y)
+    # Decompose Y_bus = Y_line + diag(y_shunt) with exact zero row sums on Y_line
+    y_line_mat = y_tot.copy()
+    np.fill_diagonal(y_line_mat, 0.0)
+    np.fill_diagonal(y_line_mat, -np.sum(y_line_mat, axis=1))
+    y_shunt_vec = np.diag(y_tot) - np.diag(y_line_mat)
+
+    gen_rows: List[Tuple[int, float, float, float, float, float]] = []
+    if ss.GENCLS.n > 0:
+        for i, b in enumerate(ss.GENCLS.bus.v):
+            if float(ss.GENCLS.u.v[i]) > 0.0:
+                gen_rows.append(
+                    (
+                        bus_map[int(b)],
+                        float(ss.GENCLS.M.v[i]),
+                        max(float(ss.GENCLS.D.v[i]), 1e-3),
+                        float(ss.GENCLS.vf.v[i]),
+                        float(ss.GENCLS.xd1.v[i]),
+                        float(ss.GENCLS.delta.v[i]),
+                    )
+                )
+    if include_genrou and ss.GENROU.n > 0:
+        # Map 4th/6th-order GENROU units to equivalent classical (E', delta_0, x'_d, M, D) preserving AC PFlow
+        for i, b in enumerate(ss.GENROU.bus.v):
+            if float(ss.GENROU.u.v[i]) > 0.0:
+                bi = bus_map[int(b)]
+                s_g = float(ss.GENROU.Pe.v[i]) + 1j * float(ss.GENROU.Qe.v[i])
+                i_g = np.conj(s_g / v_bus[bi])
+                xd = float(ss.GENROU.xd1.v[i])
+                e_c = v_bus[bi] + 1j * xd * i_g
+                m_val = float(ss.GENROU.M.v[i])
+                d_raw = float(ss.GENROU.D.v[i]) if hasattr(ss.GENROU, "D") else 0.0
+                d_val = d_raw if d_raw > 1e-6 else max(2.0, 0.05 * m_val)
+                gen_rows.append((bi, m_val, d_val, float(np.abs(e_c)), xd, float(np.angle(e_c))))
+
+    gen_rows.sort(key=lambda row: row[0])
+    gen_bus_set = {row[0] for row in gen_rows}
+    non_gen_buses = [bi for bi in range(n_b) if bi not in gen_bus_set]
+    non_gen_buses.sort(key=lambda bi: (-pq_load_p[bi], bi))
+    ibr_list = sorted(non_gen_buses[: min(num_ibr_buses, len(non_gen_buses))])
+
+    M = torch.tensor([row[1] for row in gen_rows], device=device, dtype=dtype)
+    D = torch.tensor([row[2] for row in gen_rows], device=device, dtype=dtype)
+    E = torch.tensor([row[3] for row in gen_rows], device=device, dtype=dtype)
+    x_d_prime = torch.tensor([row[4] for row in gen_rows], device=device, dtype=dtype)
+    delta_raw = torch.tensor([row[5] for row in gen_rows], device=device, dtype=dtype)
+    gen_buses = torch.tensor([row[0] for row in gen_rows], device=device, dtype=torch.long)
+    ibr_buses = torch.tensor(ibr_list, device=device, dtype=torch.long)
+
+    g_line_64 = torch.tensor(y_line_mat.real, device=device, dtype=torch.float64)
+    b_line_64 = torch.tensor(y_line_mat.imag, device=device, dtype=torch.float64)
+    y_shunt_re_64 = torch.tensor(y_shunt_vec.real, device=device, dtype=torch.float64)
+    y_shunt_im_64 = torch.tensor(y_shunt_vec.imag, device=device, dtype=torch.float64)
+
+    g_l64, b_l64, g_bus64, b_bus64, z_re64, z_im64, g_red64, b_red64 = _finalize_network_matrices(
+        g_line_64, b_line_64, y_shunt_re_64, y_shunt_im_64, gen_buses, x_d_prime.to(torch.float64)
+    )
+    g_l, b_l, g_bus, b_bus, z_re, z_im, g_red, b_red, y_shunt_re, y_shunt_im = (
+        t.to(dtype)
+        for t in (g_l64, b_l64, g_bus64, b_bus64, z_re64, z_im64, g_red64, b_red64, y_shunt_re_64, y_shunt_im_64)
+    )
+    delta_eq = to_coi_coordinates(delta_raw.unsqueeze(0), M).squeeze(0)
+    tmp_grid = PowerGridParameters(
+        M=M,
+        D=D,
+        P_m=torch.zeros_like(M),
+        E=E,
+        G=g_red,
+        B=b_red,
+        omega_0=omega_0,
+        delta_eq=delta_eq,
+        x_d_prime=x_d_prime,
+        gen_buses=gen_buses,
+        ibr_buses=ibr_buses,
+        G_bus=g_bus,
+        B_bus=b_bus,
+        G_line=g_l,
+        B_line=b_l,
+        y_shunt_re=y_shunt_re,
+        y_shunt_im=y_shunt_im,
+        Z_aug_re=z_re,
+        Z_aug_im=z_im,
+    )
+    _, p_eq = compute_terminal_pmu_observables(delta_eq.unsqueeze(0), tmp_grid)
+    tmp_grid.P_m = p_eq.squeeze(0)
+    barriers, crit = compute_pebs_energy_barriers(tmp_grid)
+    tmp_grid.pebs_barriers = barriers
+    tmp_grid.pebs_crit_angles = crit
+    return tmp_grid
+
+
+def build_wecc179_29machine_grid(
+    device: Optional[torch.device] = None,
+    dtype: torch.dtype = torch.float32,
+    omega_0: float = OMEGA_0_60HZ,
+) -> PowerGridParameters:
+    """Build WECC 179-Bus 29-Machine Western Interconnection reduced equivalent DAE grid from ANDES."""
+    return _build_grid_from_andes_case(
+        "wecc/wecc_gencls.xlsx", num_ibr_buses=10, include_genrou=False, device=device, dtype=dtype, omega_0=omega_0
+    )
+
+
+def build_npcc140_48machine_grid(
+    device: Optional[torch.device] = None,
+    dtype: torch.dtype = torch.float32,
+    omega_0: float = OMEGA_0_60HZ,
+) -> PowerGridParameters:
+    """Build NPCC 140-Bus 48-Machine Northeast equivalent DAE grid from ANDES (21 GENCLS + 27 GENROU-equiv)."""
+    return _build_grid_from_andes_case(
+        "npcc/npcc.xlsx", num_ibr_buses=8, include_genrou=True, device=device, dtype=dtype, omega_0=omega_0
     )
 
 
@@ -1543,7 +1765,7 @@ def simulate_sparse_pmu_windows(
     bad_data_scale: float = 8.0,
     meas_noise_std: float = 0.008,
     init_angle_std: float = 0.12,
-    init_omega_std: float = 0.04,
+    init_omega_std: float = 0.0025,
     seed: int = 42,
 ) -> Dict[str, Tensor]:
     """Simulate full DAE Swing-Levy trajectories & generate sparse 4-channel bus terminal PMUs."""
@@ -1571,7 +1793,10 @@ def simulate_sparse_pmu_windows(
     delta_eq = grid.delta_eq if grid.delta_eq is not None else torch.zeros(n_g, device=device, dtype=dtype)
     delta = delta_eq.unsqueeze(0) + init_angle_std * torch.randn(num_windows, n_g, generator=gen, device=device, dtype=dtype)
     delta = to_coi_coordinates(delta, grid.M)
-    omega = init_omega_std * torch.randn(num_windows, n_g, generator=gen, device=device, dtype=dtype)
+    # Rotor speeds are expressed relative to the COI frame (consistent with the COI-projected angles)
+    omega = to_coi_coordinates(
+        init_omega_std * torch.randn(num_windows, n_g, generator=gen, device=device, dtype=dtype), grid.M
+    )
 
     delta_hist[:, 0, :] = delta
     omega_hist[:, 0, :] = omega
@@ -1580,24 +1805,23 @@ def simulate_sparse_pmu_windows(
 
     sqrt_dt = math.sqrt(dt_sub)
     dt_alpha = dt_sub ** (1.0 / alpha_t)
-    dt_ibr_alpha = dt_sub ** (1.0 / ibr_alpha)
+    # Converter bursts are held over each PMU interval (zero-order hold) with an amplitude that depends only on
+    # the physical reporting interval, so the injected disturbance is invariant to the integration substep.
+    dt_ibr_alpha = dt_pmu ** (1.0 / ibr_alpha)
     n_ibr = grid.ibr_buses.numel() if grid.ibr_buses is not None else 0
 
     for step in range(total_pmu_steps - 1):
-        i_ibr_re_last = None
-        i_ibr_im_last = None
+        if n_ibr > 0:
+            i_ibr_re = ibr_gamma * _sample_cms_symmetric_stable(
+                (num_windows, n_ibr), ibr_alpha, generator=gen, device=device, dtype=dtype
+            ) * dt_ibr_alpha
+            i_ibr_im = 0.5 * ibr_gamma * _sample_cms_symmetric_stable(
+                (num_windows, n_ibr), ibr_alpha, generator=gen, device=device, dtype=dtype
+            ) * dt_ibr_alpha
+        else:
+            i_ibr_re, i_ibr_im = None, None
+        i_ibr_re_last, i_ibr_im_last = i_ibr_re, i_ibr_im
         for _ in range(substeps):
-            if n_ibr > 0:
-                i_ibr_re = ibr_gamma * _sample_cms_symmetric_stable(
-                    (num_windows, n_ibr), ibr_alpha, generator=gen, device=device, dtype=dtype
-                ) * dt_ibr_alpha
-                i_ibr_im = 0.5 * ibr_gamma * _sample_cms_symmetric_stable(
-                    (num_windows, n_ibr), ibr_alpha, generator=gen, device=device, dtype=dtype
-                ) * dt_ibr_alpha
-            else:
-                i_ibr_re, i_ibr_im = None, None
-            i_ibr_re_last, i_ibr_im_last = i_ibr_re, i_ibr_im
-
             _, p_e = compute_terminal_pmu_observables(delta, grid, i_ibr_re=i_ibr_re, i_ibr_im=i_ibr_im)
             d_w = torch.randn(num_windows, n_g, generator=gen, device=device, dtype=dtype) * sqrt_dt
             d_l = _sample_cms_symmetric_stable(
@@ -1605,7 +1829,9 @@ def simulate_sparse_pmu_windows(
             ) * dt_alpha.unsqueeze(0)
 
             drift_omega = (grid.P_m - p_e - grid.D * omega) / grid.M
-            omega = omega + drift_omega * dt_sub + (sigma_t / grid.M) * d_w + (gamma_t / grid.M) * d_l
+            omega = to_coi_coordinates(
+                omega + drift_omega * dt_sub + (sigma_t / grid.M) * d_w + (gamma_t / grid.M) * d_l, grid.M
+            )
             delta = to_coi_coordinates(delta + grid.omega_0 * omega * dt_sub, grid.M)
 
         delta_hist[:, step + 1, :] = delta

@@ -38,9 +38,13 @@ from levy_pigno_dse import (
 
 
 def _crps_ensemble(samples: torch.Tensor, target: torch.Tensor) -> float:
+    """Fair (unbiased) ensemble CRPS: pair term averaged over S(S-1) off-diagonal pairs."""
+    s = samples.shape[1]
     term1 = torch.mean(torch.abs(samples - target.unsqueeze(1)), dim=1)
+    if s < 2:
+        return float(torch.mean(term1).item())
     diff = torch.abs(samples.unsqueeze(2) - samples.unsqueeze(1))
-    term2 = 0.5 * torch.mean(diff, dim=(1, 2))
+    term2 = 0.5 * torch.sum(diff, dim=(1, 2)) / float(s * (s - 1))
     return float(torch.mean(term1 - term2).item())
 
 
@@ -49,6 +53,14 @@ def _coverage(samples: torch.Tensor, target: torch.Tensor, level: float = 0.90) 
     q_low = torch.quantile(samples, alpha_q, dim=1)
     q_high = torch.quantile(samples, 1.0 - alpha_q, dim=1)
     return float(torch.mean(((target >= q_low) & (target <= q_high)).to(torch.float32)).item())
+
+
+def _interval_width(samples: torch.Tensor, level: float = 0.90) -> float:
+    """Mean predictive interval width (MPIW) over all windows, steps, and generators."""
+    alpha_q = 0.5 * (1.0 - level)
+    q_low = torch.quantile(samples, alpha_q, dim=1)
+    q_high = torch.quantile(samples, 1.0 - alpha_q, dim=1)
+    return float(torch.mean(q_high - q_low).item())
 
 
 def _tail_pinball_ql99(samples: torch.Tensor, target: torch.Tensor) -> float:
@@ -90,7 +102,14 @@ def _evaluate_ens(
     lat_ms: float,
     alpha_hat: float = float("nan"),
     gamma_hat: float = float("nan"),
+    coi_M: Optional[torch.Tensor] = None,
 ) -> Dict[str, float]:
+    if coi_M is not None:
+        # Score in the estimator's COI frame: only relative angles/speeds are identifiable
+        d_est = to_coi_coordinates(d_est, coi_M)
+        w_est = to_coi_coordinates(w_est, coi_M)
+        d_true = to_coi_coordinates(d_true, coi_M)
+        w_true = to_coi_coordinates(w_true, coi_M)
     d_mean = torch.mean(d_est, dim=1)
     w_mean = torch.mean(w_est, dim=1)
     obs_d_rmse = float(torch.sqrt(torch.mean((d_mean[..., obs_buses] - d_true[..., obs_buses]) ** 2)).item())
@@ -100,6 +119,8 @@ def _evaluate_ens(
     hid_ql99 = _tail_pinball_ql99(d_est[..., hid_buses], d_true[..., hid_buses])
     hid_cov90 = _coverage(d_est[..., hid_buses], d_true[..., hid_buses], 0.90)
     hid_cov99 = _coverage(d_est[..., hid_buses], d_true[..., hid_buses], 0.99)
+    hid_mpiw90 = _interval_width(d_est[..., hid_buses], 0.90)
+    hid_mpiw99 = _interval_width(d_est[..., hid_buses], 0.99)
     out = {
         "observed_angle_rmse_rad": round(obs_d_rmse, 4),
         "observed_angle_rmse_deg": round(obs_d_rmse * 180.0 / math.pi, 2),
@@ -110,6 +131,8 @@ def _evaluate_ens(
         "hidden_angle_ql99": round(hid_ql99, 4),
         "hidden_angle_cov90": round(hid_cov90, 4),
         "hidden_angle_cov99": round(hid_cov99, 4),
+        "hidden_angle_mpiw90_rad": round(hid_mpiw90, 4),
+        "hidden_angle_mpiw99_rad": round(hid_mpiw99, 4),
         "single_window_latency_ms": round(lat_ms, 2),
     }
     if not math.isnan(alpha_hat):
@@ -131,6 +154,7 @@ def run_mcc_enkf_dae(
     n_ens: int = 32,
     meas_std: float = 0.015,
     mcc_sigma: float = 0.08,
+    channel_scales: Optional[Sequence[float]] = None,
     seed: int = 42,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Maximum-Correntropy Ensemble Kalman Filter (MCC-EnKF-DAE) on sparse 4-ch bus PMUs."""
@@ -146,7 +170,9 @@ def run_mcc_enkf_dae(
         delta_eq.view(1, 1, n_g) + 0.12 * torch.randn((bsz, n_ens, n_g), generator=gen, device=y_pmu.device, dtype=y_pmu.dtype),
         grid.M,
     )
-    w_curr = 0.04 * torch.randn((bsz, n_ens, n_g), generator=gen, device=y_pmu.device, dtype=y_pmu.dtype)
+    w_curr = (0.04 / math.sqrt(max(float(grid.omega_0), 1.0))) * torch.randn(
+        (bsz, n_ens, n_g), generator=gen, device=y_pmu.device, dtype=y_pmu.dtype
+    )
 
     for k in range(t_len):
         if k > 0:
@@ -167,13 +193,25 @@ def run_mcc_enkf_dae(
                 dx = x_b - torch.mean(x_b, dim=0, keepdim=True)
                 dy = y_p - torch.mean(y_p, dim=0, keepdim=True)
                 innov = y_obs_vec.unsqueeze(0) - y_p
+                if channel_scales is not None:
+                    ch_scale = torch.tensor(
+                        channel_scales, device=y_pmu.device, dtype=y_pmu.dtype
+                    ).view(1, 4).expand(obs_idx.numel(), 4).reshape(-1)
+                    meas_std_vec = meas_std * ch_scale
+                    mcc_sigma_vec = mcc_sigma * ch_scale
+                else:
+                    meas_std_vec = y_obs_vec.new_full((y_obs_vec.numel(),), meas_std)
+                    mcc_sigma_vec = y_obs_vec.new_full((y_obs_vec.numel(),), mcc_sigma)
                 # MCC Gaussian correntropy weight per observation channel
-                c_w = torch.clamp(torch.exp(-torch.mean(innov ** 2, dim=0) / (2.0 * (mcc_sigma ** 2))), min=0.05)
-                r_diag = (meas_std ** 2) / c_w
+                c_w = torch.clamp(torch.exp(-torch.mean(innov ** 2, dim=0) / (2.0 * (mcc_sigma_vec ** 2))), min=0.05)
+                r_diag = (meas_std_vec ** 2) / c_w
                 p_xy = (dx.T @ dy) / max(1, n_ens - 1)
                 p_yy = (dy.T @ dy) / max(1, n_ens - 1) + torch.diag(r_diag)
                 gain = torch.linalg.solve(p_yy.T, p_xy.T).T
-                x_upd = x_b + (innov * c_w.unsqueeze(0)) @ gain.T
+                eps_obs = torch.sqrt(r_diag).unsqueeze(0) * torch.randn(
+                    (n_ens, y_obs_vec.numel()), generator=gen, device=y_pmu.device, dtype=y_pmu.dtype
+                )
+                x_upd = x_b + ((y_obs_vec.unsqueeze(0) + eps_obs) - y_p) @ gain.T
                 d_curr[b] = to_coi_coordinates(x_upd[:, :n_g], grid.M)
                 w_curr[b] = x_upd[:, n_g:]
 
@@ -191,6 +229,7 @@ def run_levy_pf_dae(
     alpha: float = 1.45,
     gamma: float = 0.12,
     obs_scale: float = 0.035,
+    channel_scales: Optional[Sequence[float]] = None,
     seed: int = 42,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Sequential Monte Carlo Bootstrap Levy Particle Filter (Levy-PF-DAE) baseline."""
@@ -200,6 +239,11 @@ def run_levy_pf_dae(
     bsz, t_len, _, _ = y_pmu.shape
     n_g = grid.num_generators
     delta_eq = grid.delta_eq if grid.delta_eq is not None else torch.zeros(n_g, device=y_pmu.device, dtype=y_pmu.dtype)
+    ch_scale_pf = (
+        torch.tensor(channel_scales, device=y_pmu.device, dtype=y_pmu.dtype).view(1, 1, 4)
+        if channel_scales is not None
+        else None
+    )
 
     d_hist = torch.zeros(bsz, n_particles, t_len, n_g, device=y_pmu.device, dtype=y_pmu.dtype)
     w_hist = torch.zeros(bsz, n_particles, t_len, n_g, device=y_pmu.device, dtype=y_pmu.dtype)
@@ -208,7 +252,8 @@ def run_levy_pf_dae(
         delta_eq.view(1, 1, n_g) + 0.12 * torch.randn((bsz, n_particles, n_g), generator=gen, device=y_pmu.device, dtype=y_pmu.dtype),
         grid.M,
     )
-    w_curr = 0.04 * torch.randn((bsz, n_particles, n_g), generator=gen, device=y_pmu.device, dtype=y_pmu.dtype)
+    inv_sqrt_w0 = 1.0 / math.sqrt(max(float(grid.omega_0), 1.0))
+    w_curr = (0.04 * inv_sqrt_w0) * torch.randn((bsz, n_particles, n_g), generator=gen, device=y_pmu.device, dtype=y_pmu.dtype)
     dt_alpha = dt ** (1.0 / alpha)
 
     for k in range(t_len):
@@ -223,7 +268,10 @@ def run_levy_pf_dae(
         for b in range(bsz):
             obs_idx = torch.nonzero(obs_mask[b, k, :, 0] > 0.5, as_tuple=False).squeeze(-1)
             if obs_idx.numel() > 0:
-                err_sq = ((y_pred_k[b, :, obs_idx, :] - y_pmu[b, k, obs_idx, :].unsqueeze(0)) ** 2).reshape(n_particles, -1)
+                diff_k = y_pred_k[b, :, obs_idx, :] - y_pmu[b, k, obs_idx, :].unsqueeze(0)
+                if ch_scale_pf is not None:
+                    diff_k = diff_k / ch_scale_pf
+                err_sq = (diff_k ** 2).reshape(n_particles, -1)
                 # Student-t(nu=3) log-likelihood across observed channels
                 log_w = -2.0 * torch.sum(torch.log1p(err_sq / (3.0 * (obs_scale ** 2))), dim=-1)
                 log_w = log_w - torch.max(log_w)
@@ -233,7 +281,9 @@ def run_levy_pf_dae(
                     d_curr[b, idx_res] + 0.004 * torch.randn((n_particles, n_g), generator=gen, device=y_pmu.device, dtype=y_pmu.dtype),
                     grid.M,
                 )
-                w_curr[b] = w_curr[b, idx_res] + 0.004 * torch.randn((n_particles, n_g), generator=gen, device=y_pmu.device, dtype=y_pmu.dtype)
+                w_curr[b] = w_curr[b, idx_res] + (0.004 * inv_sqrt_w0) * torch.randn(
+                    (n_particles, n_g), generator=gen, device=y_pmu.device, dtype=y_pmu.dtype
+                )
 
         d_hist[:, :, k, :] = d_curr
         w_hist[:, :, k, :] = w_curr
@@ -247,11 +297,18 @@ def run_huber_mhe_dae(
     dt: float = 0.02,
     iters: int = 25,
     lr: float = 0.04,
+    channel_scales: Optional[Sequence[float]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Per-window nonlinear Moving Horizon Estimation (Huber-MHE-DAE, arXiv:2611.10468 baseline)."""
     bsz, t_len, _, _ = y_pmu.shape
     n_g = grid.num_generators
     delta_eq = grid.delta_eq if grid.delta_eq is not None else torch.zeros(n_g, device=y_pmu.device, dtype=y_pmu.dtype)
+    ch_scale_mhe = (
+        torch.tensor(channel_scales, device=y_pmu.device, dtype=y_pmu.dtype).view(1, 1, 1, 4)
+        if channel_scales is not None
+        else None
+    )
+    denom_obs = torch.clamp(obs_mask.expand_as(y_pmu).sum(), min=1.0)
 
     d_param = nn.Parameter(delta_eq.view(1, 1, n_g).expand(bsz, t_len, n_g).clone())
     w_param = nn.Parameter(torch.zeros(bsz, t_len, n_g, device=y_pmu.device, dtype=y_pmu.dtype))
@@ -261,9 +318,12 @@ def run_huber_mhe_dae(
         opt.zero_grad()
         d_coi = to_coi_coordinates(d_param, grid.M)
         y_pred, p_e = compute_terminal_pmu_observables(d_coi, grid)
-        # Huber loss on masked PMU measurements
-        err = (y_pred - y_pmu) * obs_mask
-        l_obs = torch.mean(F.smooth_l1_loss(err, torch.zeros_like(err), beta=0.04, reduction="none"))
+        # Huber loss normalized over observed PMU entries (avoid O(Nb) zero-mask dilution)
+        diff = y_pred - y_pmu
+        if ch_scale_mhe is not None:
+            diff = diff / ch_scale_mhe
+        err = diff * obs_mask
+        l_obs = torch.sum(F.smooth_l1_loss(err, torch.zeros_like(err), beta=0.04, reduction="none") * obs_mask) / denom_obs
         # Swing dynamic residuals (Huberized to allow jumps, quadratic on angle kinematics)
         rhs = grid.P_m - p_e - grid.D * w_param
         res_w = grid.M * (w_param[:, 1:] - w_param[:, :-1]) - 0.5 * dt * (rhs[:, 1:] + rhs[:, :-1])
@@ -330,6 +390,7 @@ class ConditionalFlowMatchingDAE(nn.Module):
             x1 = x1_pool[perm]
             h = self._encode_pmu(y_prior[perm], m_prior[perm], grid)
             x0 = torch.randn_like(x1) * 0.12
+            x0[..., 1] = x0[..., 1] / math.sqrt(max(float(grid.omega_0), 1.0))
             x0[..., 0] = to_coi_coordinates(x0[..., 0] + (grid.delta_eq if grid.delta_eq is not None else 0.0), grid.M)
             t = torch.rand(x1.shape[0], 1, 1, 1, device=x1.device, dtype=x1.dtype)
             xt = (1.0 - t) * x0 + t * x1
@@ -354,6 +415,7 @@ class ConditionalFlowMatchingDAE(nn.Module):
         with torch.no_grad():
             h = self._encode_pmu(y_pmu, obs_mask, grid).unsqueeze(1).expand(bsz, num_samples, t_len, n_g, -1)
         x = torch.randn(bsz, num_samples, t_len, n_g, 2, device=y_pmu.device, dtype=y_pmu.dtype) * 0.12
+        x[..., 1] = x[..., 1] / math.sqrt(max(float(grid.omega_0), 1.0))
         x[..., 0] = to_coi_coordinates(delta_eq.view(1, 1, 1, n_g) + x[..., 0], grid.M)
 
         dt_ode = 1.0 / ode_steps
@@ -582,6 +644,13 @@ def evaluate_pigno(
             lat_ms = _measure_single_window_ms(
                 lambda: model(sim_data["y_pmu"][:1], sim_data["obs_mask"][:1], grid, num_samples_S=num_samples_S, compute_fut=False)
             )
+            lat_s24_ms = (
+                _measure_single_window_ms(
+                    lambda: model(sim_data["y_pmu"][:1], sim_data["obs_mask"][:1], grid, num_samples_S=24, compute_fut=False)
+                )
+                if num_samples_S != 24
+                else lat_ms
+            )
             out = model(
                 sim_data["y_pmu"], sim_data["obs_mask"], grid,
                 num_samples_S=num_samples_S, precomputed_anchor=anc_all, compute_fut=False,
@@ -589,10 +658,14 @@ def evaluate_pigno(
             d_est, w_est = out["delta_est"], out["omega_est"]
             a_hat, g_hat = out["alpha_hat"], out["gamma_hat"]
 
-    return _evaluate_ens(
+    res = _evaluate_ens(
         d_est, w_est, sim_data["x_est_true"][..., 0], sim_data["x_est_true"][..., 1],
-        obs_buses, hid_buses, lat_ms, float(a_hat.mean().item()), float(g_hat.mean().item()),
+        obs_buses, hid_buses, lat_ms, float(a_hat.mean().item()), float(g_hat.mean().item()), coi_M=grid.M,
     )
+    if not deterministic:
+        res["single_window_latency_s24_ms"] = round(lat_s24_ms, 2)
+        res["num_samples_S_eval"] = int(num_samples_S)
+    return res
 
 
 # ============================================================================
@@ -666,16 +739,26 @@ def run_subset_simulation_128(
     gen = torch.Generator(device=device).manual_seed(seed)
     fut_dim = grid.num_generators * model.k_fut
     barriers = grid.pebs_barriers
-    if barriers is None:
-        barriers, _ = compute_pebs_energy_barriers(grid)
+    crit_angles = grid.pebs_crit_angles
+    if barriers is None or crit_angles is None:
+        barriers, crit_angles = compute_pebs_energy_barriers(grid)
     min_b = float(torch.min(barriers).item())
+    n_g = grid.num_generators
+    delta_eq = grid.delta_eq if grid.delta_eq is not None else torch.zeros(n_g, device=device, dtype=dtype)
+
+    def _perf_score(d_t: torch.Tensor, w_t: torch.Tensor, ev_t: torch.Tensor) -> torch.Tensor:
+        d_rel = torch.abs(d_t - delta_eq.view(1, 1, -1))
+        ang_ratio = torch.amax(d_rel / crit_angles.view(1, 1, -1).clamp(min=1e-4), dim=(-2, -1))
+        v_ratio = torch.amax(compute_transient_energy(d_t, w_t, grid), dim=-1) / max(min_b, 1e-4)
+        perf_safe = torch.clamp(torch.maximum(0.95 * ang_ratio, 0.95 * torch.clamp(v_ratio, min=0.0, max=1.0)), min=0.0, max=0.9999)
+        perf_fail = 1.0 + torch.clamp(torch.maximum(ang_ratio - 1.0, v_ratio - 1.0), min=0.0) + 1e-4
+        return torch.where(ev_t > 0.5, perf_fail, perf_safe)
 
     with torch.no_grad():
         z0 = model.base_dist.sample((1, 64, fut_dim), device=device, dtype=dtype, generator=gen).squeeze(0)
         d0, w0, _ = model.forward_fut(z0.unsqueeze(0), x_last, h_sum, grid)
         _, ev0, tau0 = eval_helper._evaluate_boundary_crossing(d0.squeeze(0), w0.squeeze(0), grid)
-        v0 = torch.amax(compute_transient_energy(d0.squeeze(0), w0.squeeze(0), grid), dim=-1)
-        perf0 = torch.where(ev0 > 0.5, torch.maximum(v0, torch.full_like(v0, min_b + 0.1)), v0)
+        perf0 = _perf_score(d0.squeeze(0), w0.squeeze(0), ev0)
 
         n_seeds = 16
         seed_idx = torch.topk(perf0, k=n_seeds).indices
@@ -698,8 +781,7 @@ def run_subset_simulation_128(
             z_prop = torch.where(upd_mask, z_fresh, z_curr)
             d_p, w_p, _ = model.forward_fut(z_prop.unsqueeze(0), x_last, h_sum, grid)
             _, ev_p, tau_p = eval_helper._evaluate_boundary_crossing(d_p.squeeze(0), w_p.squeeze(0), grid)
-            v_p = torch.amax(compute_transient_energy(d_p.squeeze(0), w_p.squeeze(0), grid), dim=-1)
-            perf_p = torch.where(ev_p > 0.5, torch.maximum(v_p, torch.full_like(v_p, min_b + 0.1)), v_p)
+            perf_p = _perf_score(d_p.squeeze(0), w_p.squeeze(0), ev_p)
 
             acc = perf_p >= v_thresh
             z_curr = torch.where(acc.unsqueeze(-1), z_prop, z_curr)
@@ -720,127 +802,171 @@ def benchmark_rare_event_grid(
     grid: PowerGridParameters,
     obs_buses: Sequence[int],
     label: str,
+    log_innov_scale: Optional[float] = None,
     seed: int = 42,
+    mc_batches: int = 60,
+    mc_batch_size: int = 2000,
+    n_trials: int = 20,
+    sim_kwargs: Optional[Dict[str, float]] = None,
 ) -> Dict[str, object]:
-    """Compare 6 rare-event estimators at equal N=128 budget against seeded 24,000-sample GT MC."""
+    """Compare 6 rare-event estimators at equal N=128 budget against seeded 120,000-sample GT MC.
+
+    Following Algorithm 1, the forecast is conditioned on the reconstructed terminal state x_hat_K
+    (posterior mean of the operator on the conditioning window), not on the equilibrium.
+    """
     sim = simulate_sparse_pmu_windows(
-        grid, num_windows=1, window_steps_K=12, forecast_steps_Kf=8, observed_buses=obs_buses, seed=seed
+        grid, num_windows=1, window_steps_K=12, forecast_steps_Kf=8, observed_buses=obs_buses, seed=seed,
+        **(sim_kwargs or {}),
     )
     orig_scale = float(model.log_innov_scale.item())
-    with torch.no_grad():
-        model.log_innov_scale.copy_(torch.tensor(-2.25, device=model.log_innov_scale.device, dtype=model.log_innov_scale.dtype))
-        _, h_sum, _ = model.encoder(sim["y_pmu"], sim["obs_mask"], grid)
-        x_last = torch.stack([grid.delta_eq.unsqueeze(0), torch.zeros(1, grid.num_generators, device=h_sum.device, dtype=h_sum.dtype)], dim=-1)
+    eff_scale = orig_scale if log_innov_scale is None else float(log_innov_scale)
+    try:
+        with torch.no_grad():
+            if log_innov_scale is not None:
+                model.log_innov_scale.copy_(
+                    torch.tensor(eff_scale, device=model.log_innov_scale.device, dtype=model.log_innov_scale.dtype)
+                )
+            _, h_sum, _ = model.encoder(sim["y_pmu"], sim["obs_mask"], grid)
+            torch.manual_seed(seed)
+            out_rec = model(sim["y_pmu"], sim["obs_mask"], grid, num_samples_S=256, compute_fut=False)
+            d_hat_k = to_coi_coordinates(out_rec["delta_est"][:, :, -1, :].mean(dim=1), grid.M)
+            w_hat_k = to_coi_coordinates(out_rec["omega_est"][:, :, -1, :].mean(dim=1), grid.M)
+            x_last = torch.stack([d_hat_k, w_hat_k], dim=-1)
 
-        gt_ev, gt_tau = [], []
-        gt_gen = torch.Generator(device=h_sum.device).manual_seed(seed + 9000)
-        eval_helper = CUEPBigJumpMixtureIS(dt_pmu=0.02)
-        for _ in range(12):
-            z_mc = model.base_dist.sample(
-                (1, 2000, grid.num_generators * model.k_fut),
-                device=h_sum.device,
-                dtype=h_sum.dtype,
-                generator=gt_gen,
-            )
-            d_mc, w_mc, _ = model.forward_fut(z_mc, x_last, h_sum, grid)
-            _, ev, tau = eval_helper._evaluate_boundary_crossing(d_mc.squeeze(0), w_mc.squeeze(0), grid)
-            gt_ev.append(ev)
-            gt_tau.append(tau)
-        ev_all = torch.cat(gt_ev, dim=0)
-        tau_all = torch.cat(gt_tau, dim=0)
-        p_true = float(torch.mean(ev_all).item())
-        tau_ev = tau_all[ev_all > 0.5]
-        tau_true = float(torch.mean(tau_ev).item()) if tau_ev.numel() > 0 else float(model.k_fut * 0.02)
+            gt_ev, gt_tau = [], []
+            gt_gen = torch.Generator(device=h_sum.device).manual_seed(seed + 9000)
+            eval_helper = CUEPBigJumpMixtureIS(dt_pmu=0.02)
+            for _ in range(mc_batches):
+                z_mc = model.base_dist.sample(
+                    (1, mc_batch_size, grid.num_generators * model.k_fut),
+                    device=h_sum.device,
+                    dtype=h_sum.dtype,
+                    generator=gt_gen,
+                )
+                d_mc, w_mc, _ = model.forward_fut(z_mc, x_last, h_sum, grid)
+                _, ev, tau = eval_helper._evaluate_boundary_crossing(d_mc.squeeze(0), w_mc.squeeze(0), grid)
+                gt_ev.append(ev)
+                gt_tau.append(tau)
+            ev_all = torch.cat(gt_ev, dim=0)
+            tau_all = torch.cat(gt_tau, dim=0)
+            n_mc_total = int(ev_all.numel())
+            p_true = float(torch.mean(ev_all).item())
+            mc_se = math.sqrt(max(p_true * (1.0 - p_true), 1e-12) / max(1, n_mc_total))
+            mc_rel_se = mc_se / max(p_true, 1e-8)
+            mc_log10_se = mc_se / (max(p_true, 1e-8) * math.log(10.0))
+            tau_ev = tau_all[ev_all > 0.5]
+            tau_true = float(torch.mean(tau_ev).item()) if tau_ev.numel() > 0 else float(model.k_fut * 0.02)
 
-    method_names = [
-        "naive_mc_128",
-        "full_space_is_128",
-        "fixed_subspace_v1_128",
-        "defensive_cem_is_128",
-        "subset_simulation_128",
-        "cuep_bjp_is_v16_ours_128",
-    ]
-    samplers = {
-        "full_space_is_128": CUEPBigJumpMixtureIS(tilted_nu=1.35, mode="full_space", dt_pmu=0.02),
-        "fixed_subspace_v1_128": CUEPBigJumpMixtureIS(tilted_nu=1.35, subspace_rank_rc=4, mode="fixed_subspace", dt_pmu=0.02),
-        "cuep_bjp_is_v16_ours_128": CUEPBigJumpMixtureIS(
-            tilted_nu=1.35, shift_step=1.20, defensive_eta=0.70, mode="bjp_mixture",
-            dimension_adaptive_scale=True, stratum_lhs_background=True,
-            rank2_weight_fraction=0.25, generator_scaled_rank2=True, coherent_gen_boost=0.50,
-            chord_probe_z=35.0, dimension_adaptive_rank2=True, single_gen_chord_probe=True,
-            coherent_stride4_probe=True, coherent_temporal_decay=0.92, pebs_ray_blend=0.15,
-            latent_tail_hazard=True, dimension_adaptive_shift=True, shift_dim_exponent=0.16,
-            owen_zhou_cv=True, analytical_union_cv=True, union_cv_tau=0.95,
-            coherent_double_union_cv=True, union_cv_tau_base=0.910, union_cv_tau_span=0.040,
-            union_cv_tau_power=0.5, coherent_double_cv_tau=0.50, dt_pmu=0.02,
-        ),
-    }
-
-    summary: Dict[str, object] = {
-        "grid": label,
-        "Ng": grid.num_generators,
-        "Nb": grid.num_buses,
-        "D_fut": grid.num_generators * model.k_fut,
-        "mc_gt_samples": 24000,
-        "p_instab_true_24k": round(p_true, 6),
-        "tau_bdry_true_s": round(tau_true, 4),
-        "methods": {},
-    }
-    n_trials = 6
-    for name in method_names:
-        ests, ess_list, wmax_list, lats, w1_list = [], [], [], [], []
-        for tr in range(n_trials):
-            t0 = time.perf_counter()
-            if name == "naive_mc_128":
-                with torch.no_grad():
-                    mc_gen = torch.Generator(device=h_sum.device).manual_seed(100 + tr)
-                    z_m = model.base_dist.sample(
-                        (1, 128, grid.num_generators * model.k_fut),
-                        device=h_sum.device,
-                        dtype=h_sum.dtype,
-                        generator=mc_gen,
-                    )
-                    d_m, w_m, _ = model.forward_fut(z_m, x_last, h_sum, grid)
-                    _, ev_m, tau_m = eval_helper._evaluate_boundary_crossing(d_m.squeeze(0), w_m.squeeze(0), grid)
-                    p_m = float(torch.mean(ev_m).item())
-                    ess_v, wmax_v, ev_w = 128.0, 1.0, ev_m
-            elif name == "defensive_cem_is_128":
-                p_m, ess_v, wmax_v, tau_m, ev_m, w_ce = run_defensive_cem_is_128(model, grid, x_last, h_sum, eval_helper, seed=100 + tr)
-                ev_w = ev_m * w_ce
-            elif name == "subset_simulation_128":
-                p_m, tau_m, ev_m = run_subset_simulation_128(model, grid, x_last, h_sum, eval_helper, seed=100 + tr)
-                ess_v, wmax_v, ev_w = 64.0, 1.0, ev_m
-            else:
-                res = samplers[name].estimate_rare_event(model, grid, x_last, h_sum, num_is_samples=128, seed=100 + tr)
-                p_m = float(res["p_instab_est"].item())
-                ess_v = float(res["ess"].item())
-                wmax_v = float(res["max_weight"].item())
-                tau_m = res["tau_bdry_samples"]
-                _, ev_m, _ = samplers[name]._evaluate_boundary_crossing(res["delta_fut_samples"], res["omega_fut_samples"], grid)
-                ev_w = ev_m * res["weights"]
-
-            lats.append((time.perf_counter() - t0) * 1000.0)
-            ests.append(p_m)
-            ess_list.append(ess_v)
-            wmax_list.append(wmax_v)
-            if torch.sum(ev_w) > 1e-12 and tau_ev.numel() > 0:
-                w1_list.append(_wasserstein_1d(tau_m[ev_m > 0.5], ev_w[ev_m > 0.5], tau_ev))
-
-        mean_est = sum(ests) / n_trials
-        rel_rmse = math.sqrt(sum((e - p_true) ** 2 for e in ests) / n_trials) / max(p_true, 1e-8)
-        log_rel_err = abs(math.log10(max(mean_est, 1e-7)) - math.log10(max(p_true, 1e-7)))
-        summary["methods"][name] = {
-            "mean_p_est": round(mean_est, 6),
-            "rel_rmse_6trials": round(rel_rmse, 4),
-            "log10_rel_error": round(log_rel_err, 4),
-            "ess_over_128": round(sum(ess_list) / n_trials, 2),
-            "max_weight": round(max(wmax_list), 3),
-            "tau_w1_error_s": round(sum(w1_list) / max(1, len(w1_list)), 4),
-            "latency_ms": round(sum(lats) / n_trials, 2),
+        method_names = [
+            "naive_mc_128",
+            "full_space_is_128",
+            "fixed_subspace_v1_128",
+            "defensive_cem_is_128",
+            "subset_simulation_128",
+            "cuep_bjp_is_v16_ours_128",
+        ]
+        samplers = {
+            "full_space_is_128": CUEPBigJumpMixtureIS(tilted_nu=1.35, mode="full_space", dt_pmu=0.02),
+            "fixed_subspace_v1_128": CUEPBigJumpMixtureIS(tilted_nu=1.35, subspace_rank_rc=4, mode="fixed_subspace", dt_pmu=0.02),
+            "cuep_bjp_is_v16_ours_128": CUEPBigJumpMixtureIS(
+                tilted_nu=1.35, shift_step=1.20, defensive_eta=0.70, mode="bjp_mixture",
+                dimension_adaptive_scale=True, stratum_lhs_background=True,
+                rank2_weight_fraction=0.25, generator_scaled_rank2=True, coherent_gen_boost=0.50,
+                chord_probe_z=35.0, dimension_adaptive_rank2=True, single_gen_chord_probe=True,
+                coherent_stride4_probe=True, coherent_temporal_decay=0.92, pebs_ray_blend=0.15,
+                latent_tail_hazard=True, dimension_adaptive_shift=True, shift_dim_exponent=0.16,
+                owen_zhou_cv=True, analytical_union_cv=True, union_cv_tau=0.95,
+                coherent_double_union_cv=True, union_cv_tau_base=0.910, union_cv_tau_span=0.040,
+                union_cv_tau_power=0.5, coherent_double_cv_tau=0.50, dt_pmu=0.02,
+            ),
         }
 
-    with torch.no_grad():
-        model.log_innov_scale.copy_(torch.tensor(orig_scale, device=model.log_innov_scale.device, dtype=model.log_innov_scale.dtype))
+        summary: Dict[str, object] = {
+            "grid": label,
+            "Ng": grid.num_generators,
+            "Nb": grid.num_buses,
+            "D_fut": grid.num_generators * model.k_fut,
+            "log_innov_scale": round(eff_scale, 4),
+            "scale_overridden": log_innov_scale is not None,
+            "mc_gt_samples": n_mc_total,
+            "num_trials": n_trials,
+            "p_instab_true_mc": round(p_true, 6),
+            "mc_gt_se": round(mc_se, 6),
+            "mc_gt_rel_se": round(mc_rel_se, 4),
+            "mc_gt_log10_se": round(mc_log10_se, 4),
+            "tau_bdry_true_s": round(tau_true, 4),
+            "methods": {},
+        }
+        for name in method_names:
+            ests, ests_untrunc, trunc_flags, ess_list, wmax_list, lats, w1_list = [], [], [], [], [], [], []
+            log_errs = []
+            for tr in range(n_trials):
+                t0 = time.perf_counter()
+                if name == "naive_mc_128":
+                    with torch.no_grad():
+                        mc_gen = torch.Generator(device=h_sum.device).manual_seed(100 + tr)
+                        z_m = model.base_dist.sample(
+                            (1, 128, grid.num_generators * model.k_fut),
+                            device=h_sum.device,
+                            dtype=h_sum.dtype,
+                            generator=mc_gen,
+                        )
+                        d_m, w_m, _ = model.forward_fut(z_m, x_last, h_sum, grid)
+                        _, ev_m, tau_m = eval_helper._evaluate_boundary_crossing(d_m.squeeze(0), w_m.squeeze(0), grid)
+                        p_m = float(torch.mean(ev_m).item())
+                        p_untrunc, trunc_f = p_m, False
+                        ess_v, wmax_v, ev_w = 128.0, 1.0, ev_m
+                elif name == "defensive_cem_is_128":
+                    p_m, ess_v, wmax_v, tau_m, ev_m, w_ce = run_defensive_cem_is_128(model, grid, x_last, h_sum, eval_helper, seed=100 + tr)
+                    p_untrunc, trunc_f = p_m, False
+                    ev_w = ev_m * w_ce
+                elif name == "subset_simulation_128":
+                    p_m, tau_m, ev_m = run_subset_simulation_128(model, grid, x_last, h_sum, eval_helper, seed=100 + tr)
+                    p_untrunc, trunc_f = p_m, False
+                    ess_v, wmax_v, ev_w = float("nan"), 1.0, ev_m
+                else:
+                    res = samplers[name].estimate_rare_event(model, grid, x_last, h_sum, num_is_samples=128, seed=100 + tr)
+                    p_m = float(res["p_instab_est"].item())
+                    p_untrunc = float(res.get("p_instab_est_untruncated", res["p_instab_est"]).item())
+                    trunc_f = bool(res.get("truncation_triggered", False))
+                    ess_v = float(res["ess"].item())
+                    wmax_v = float(res["max_weight"].item())
+                    tau_m = res["tau_bdry_samples"]
+                    _, ev_m, _ = samplers[name]._evaluate_boundary_crossing(res["delta_fut_samples"], res["omega_fut_samples"], grid)
+                    ev_w = ev_m * res["weights"]
+
+                lats.append((time.perf_counter() - t0) * 1000.0)
+                ests.append(p_m)
+                log_errs.append(abs(math.log10(max(p_m, 1e-7)) - math.log10(max(p_true, 1e-7))))
+                ests_untrunc.append(p_untrunc)
+                trunc_flags.append(1.0 if trunc_f else 0.0)
+                ess_list.append(ess_v)
+                wmax_list.append(wmax_v)
+                if torch.sum(ev_w) > 1e-12 and tau_ev.numel() > 0:
+                    w1_list.append(_wasserstein_1d(tau_m[ev_m > 0.5], ev_w[ev_m > 0.5], tau_ev))
+
+            mean_est = sum(ests) / n_trials
+            p_std = math.sqrt(sum((e - mean_est) ** 2 for e in ests) / n_trials)
+            rel_rmse = math.sqrt(sum((e - p_true) ** 2 for e in ests) / n_trials) / max(p_true, 1e-8)
+            rel_rmse_untrunc = math.sqrt(sum((e - p_true) ** 2 for e in ests_untrunc) / n_trials) / max(p_true, 1e-8)
+            log_rel_err = abs(math.log10(max(mean_est, 1e-7)) - math.log10(max(p_true, 1e-7)))
+            summary["methods"][name] = {
+                "mean_p_est": round(mean_est, 6),
+                "p_est_std": round(p_std, 6),
+                "rel_rmse": round(rel_rmse, 4),
+                "rel_rmse_untruncated": round(rel_rmse_untrunc, 4),
+                "truncation_rate": round(sum(trunc_flags) / n_trials, 4),
+                "log10_rel_error": round(log_rel_err, 4),
+                "mean_abs_log10_ratio_per_trial": round(sum(log_errs) / n_trials, 4),
+                "ess_over_128": (round(sum(ess_list) / n_trials, 2) if not any(math.isnan(e) for e in ess_list) else None),
+                "max_weight": round(max(wmax_list), 3),
+                "tau_w1_error_s": round(sum(w1_list) / len(w1_list), 4) if len(w1_list) > 0 else None,
+                "tau_w1_trials_used": len(w1_list),
+                "latency_ms": round(sum(lats) / n_trials, 2),
+            }
+    finally:
+        with torch.no_grad():
+            model.log_innov_scale.copy_(torch.tensor(orig_scale, device=model.log_innov_scale.device, dtype=model.log_innov_scale.dtype))
     return summary
 
 
@@ -857,14 +983,14 @@ def main() -> None:
 
     sim_train4 = simulate_sparse_pmu_windows(
         grid4, num_windows=48, window_steps_K=12, forecast_steps_Kf=8,
-        dt_pmu=0.02, alpha=1.40, brownian_sigma=0.04, levy_gamma=0.14,
-        ibr_alpha=1.40, ibr_gamma=0.07, observed_buses=obs_buses4,
+        dt_pmu=0.02, alpha=1.40, brownian_sigma=0.025, levy_gamma=0.055,
+        ibr_alpha=1.40, ibr_gamma=0.05, observed_buses=obs_buses4,
         packet_drop_prob=0.10, bad_data_prob=0.05, bad_data_scale=8.0, meas_noise_std=0.008, seed=42,
     )
     sim_test4 = simulate_sparse_pmu_windows(
         grid4, num_windows=12, window_steps_K=12, forecast_steps_Kf=8,
-        dt_pmu=0.02, alpha=1.40, brownian_sigma=0.04, levy_gamma=0.14,
-        ibr_alpha=1.40, ibr_gamma=0.07, observed_buses=obs_buses4,
+        dt_pmu=0.02, alpha=1.40, brownian_sigma=0.025, levy_gamma=0.055,
+        ibr_alpha=1.40, ibr_gamma=0.05, observed_buses=obs_buses4,
         packet_drop_prob=0.10, bad_data_prob=0.05, bad_data_scale=8.0, meas_noise_std=0.008, seed=101,
     )
 
@@ -881,101 +1007,123 @@ def main() -> None:
         laplace_active_p_weight=0.50, laplace_reactive_q_weight=0.0, laplace_cov_p_weight=0.045,
         init_sigma_scale=1.00, laplace_pass2_sigma_y=0.0135,
         laplace_mismatch_infl_weight=1.0, laplace_residual_noise_floor=0.0135,
-        laplace_spectral_pass2=True, laplace_pass2_cal_sigma_0=0.75, laplace_pass2_cal_fisher_ref=4.0,
+        laplace_spectral_pass2=True, laplace_pass2_cal_sigma_0=0.35, laplace_pass2_cal_fisher_ref=4.0,
         laplace_zs_harmonic_weight=2.50, laplace_equipartition_prior=True, laplace_homotopy_thresh=0.35,
-        laplace_self_cal_shift_deadzone=0.175, laplace_self_cal_shift_scale=0.035,
+        laplace_self_cal_shift_deadzone=0.22, laplace_self_cal_shift_scale=0.035,
         laplace_self_cal_dirichlet_weight=0.025, laplace_self_cal_reg_weight=0.005, laplace_self_cal_iters=8,
         laplace_bdry_inertia_cap=13.5, init_excess_slope=7.4,
     )
     crit_v16 = LabelFreeVariationalSwingLoss(
         obs_nu=3.0, obs_scale=0.026, num_freqs_U=24, max_freq=180.0,
         lambda_obs=1.0, lambda_lk_batch=50.0, lambda_entropy=1.0, lambda_corr_reg=0.5,
-        lambda_fut=0.4, blind_levy=True, pivot_attenuation=0.96,
+        lambda_fut=0.4, blind_levy=True,
     )
     init_l, final_l = train_pigno(
         model_v16, crit_v16, sim_train4["y_pmu"], sim_train4["obs_mask"], grid4,
         steps=26, batch_size=10, lr=3.2e-3, num_samples_S=4, obs_scale_target=0.026,
     )
-    res_v16 = evaluate_pigno(model_v16, sim_test4, grid4, obs_buses4, hid_buses4, num_samples_S=24)
+    res_v16 = evaluate_pigno(model_v16, sim_test4, grid4, obs_buses4, hid_buses4, num_samples_S=256)
     print(f"[Benchmark] Kundur v16 done ({time.perf_counter()-t_start:.1f}s): hid_rmse={res_v16['hidden_angle_rmse_rad']}, crps={res_v16['hidden_angle_crps']}, speed_rmse={res_v16['hidden_speed_rmse']}", flush=True)
 
     grid4_n1 = drop_transmission_line(grid4, 6, 7, fraction=0.5)
     sim_n1 = simulate_sparse_pmu_windows(
         grid4_n1, num_windows=6, window_steps_K=12, forecast_steps_Kf=8,
-        alpha=1.40, levy_gamma=0.14, ibr_alpha=1.40, ibr_gamma=0.07,
+        alpha=1.40, brownian_sigma=0.025, levy_gamma=0.055, ibr_alpha=1.40, ibr_gamma=0.05,
         observed_buses=obs_buses4, packet_drop_prob=0.10, bad_data_prob=0.05, seed=202,
     )
-    res_n1 = evaluate_pigno(model_v16, sim_n1, grid4_n1, obs_buses4, hid_buses4, num_samples_S=24)
+    res_n1 = evaluate_pigno(model_v16, sim_n1, grid4_n1, obs_buses4, hid_buses4, num_samples_S=256)
     res_v16["zero_shot_n_minus_1_hidden_angle_rmse_rad"] = res_n1["hidden_angle_rmse_rad"]
     res_v16["zero_shot_n_minus_1_hidden_angle_rmse_deg"] = res_n1["hidden_angle_rmse_deg"]
     res_v16["zero_shot_n_minus_1_hidden_cov90"] = res_n1["hidden_angle_cov90"]
 
-    # 2. Deterministic PI-GNO (arXiv:2611.10468)
+    # 2. Deterministic PI-GNO (arXiv:2611.10468): identical architecture, training budget and observation scale
+    #    as Levy-PIGNO; only stochasticity (latent sampling, Levy-Khintchine and entropy terms) is switched off.
     torch.manual_seed(42)
     model_det = LevyPIGNO(
         grid=grid4, window_steps_K=12, forecast_steps_Kf=8,
         encoder_hidden_dim=36, gat_heads=4, gat_layers=3,
-        coupling_layers=4, coupling_hidden_dim=32, dt_pmu=0.02, use_anchor=True,
-        laplace_spectral_pass2=False,
+        coupling_layers=4, coupling_hidden_dim=32, coupling_scale_bound=1.6,
+        mixture_nu=1.5, mixture_pi=0.85, dt_pmu=0.02, use_anchor=True,
+        parity_tail_isometry=True, tail_isometry_radius=3.0,
+        est_odd_translation_only=True, init_odd_translation_only=True,
+        laplace_active_p_weight=0.50, laplace_reactive_q_weight=0.0, laplace_cov_p_weight=0.045,
+        init_sigma_scale=1.00, laplace_pass2_sigma_y=0.0135,
+        laplace_mismatch_infl_weight=1.0, laplace_residual_noise_floor=0.0135,
+        laplace_spectral_pass2=True, laplace_pass2_cal_sigma_0=0.35, laplace_pass2_cal_fisher_ref=4.0,
+        laplace_zs_harmonic_weight=2.50, laplace_equipartition_prior=True, laplace_homotopy_thresh=0.35,
+        laplace_self_cal_shift_deadzone=0.22, laplace_self_cal_shift_scale=0.035,
+        laplace_self_cal_dirichlet_weight=0.025, laplace_self_cal_reg_weight=0.005, laplace_self_cal_iters=8,
+        laplace_bdry_inertia_cap=13.5, init_excess_slope=7.4,
     )
     crit_det = LabelFreeVariationalSwingLoss(
-        obs_nu=3.0, obs_scale=0.042, lambda_obs=1.0, lambda_lk_batch=0.0,
+        obs_nu=3.0, obs_scale=0.026, lambda_obs=1.0, lambda_lk_batch=0.0,
         lambda_entropy=0.0, lambda_corr_reg=0.5, lambda_fut=0.0, blind_levy=False,
     )
     train_pigno(
         model_det, crit_det, sim_train4["y_pmu"], sim_train4["obs_mask"], grid4,
-        steps=14, batch_size=10, lr=3.2e-3, num_samples_S=1, obs_scale_target=0.042, deterministic=True,
+        steps=26, batch_size=10, lr=3.2e-3, num_samples_S=1, obs_scale_target=0.026, deterministic=True,
     )
     res_det = evaluate_pigno(model_det, sim_test4, grid4, obs_buses4, hid_buses4, num_samples_S=1, deterministic=True)
 
-    # 3. Gaussian-Base PIGNO ablation (L2 single-pass anchor + Gaussian base + obs_nu=30)
+    # 3. Controlled Gaussian-Base PIGNO ablation (M8: strictly ONLY mixture_pi=0.0 changed)
     torch.manual_seed(42)
     model_gauss = LevyPIGNO(
         grid=grid4, window_steps_K=12, forecast_steps_Kf=8,
         encoder_hidden_dim=36, gat_heads=4, gat_layers=3,
-        coupling_layers=4, coupling_hidden_dim=32, mixture_pi=0.0, dt_pmu=0.02, use_anchor=True, irl_anchor=False,
+        coupling_layers=4, coupling_hidden_dim=32, coupling_scale_bound=1.6,
+        mixture_nu=1.5, mixture_pi=0.0, dt_pmu=0.02, use_anchor=True,
+        parity_tail_isometry=True, tail_isometry_radius=3.0,
+        est_odd_translation_only=True, init_odd_translation_only=True,
+        laplace_active_p_weight=0.50, laplace_reactive_q_weight=0.0, laplace_cov_p_weight=0.045,
+        init_sigma_scale=1.00, laplace_pass2_sigma_y=0.0135,
+        laplace_mismatch_infl_weight=1.0, laplace_residual_noise_floor=0.0135,
+        laplace_spectral_pass2=True, laplace_pass2_cal_sigma_0=0.35, laplace_pass2_cal_fisher_ref=4.0,
+        laplace_zs_harmonic_weight=2.50, laplace_equipartition_prior=True, laplace_homotopy_thresh=0.35,
+        laplace_self_cal_shift_deadzone=0.22, laplace_self_cal_shift_scale=0.035,
+        laplace_self_cal_dirichlet_weight=0.025, laplace_self_cal_reg_weight=0.005, laplace_self_cal_iters=8,
+        laplace_bdry_inertia_cap=13.5, init_excess_slope=7.4,
     )
     crit_gauss = LabelFreeVariationalSwingLoss(
-        alpha=2.0, brownian_sigma=0.06, levy_gamma=0.01,
-        obs_nu=30.0, obs_scale=0.042, lambda_obs=1.0, lambda_lk_batch=40.0,
-        lambda_entropy=1.0, lambda_corr_reg=0.5, lambda_fut=0.4, blind_levy=False,
+        obs_nu=3.0, obs_scale=0.026, num_freqs_U=24, max_freq=180.0,
+        lambda_obs=1.0, lambda_lk_batch=50.0, lambda_entropy=1.0, lambda_corr_reg=0.5,
+        lambda_fut=0.4, blind_levy=True,
     )
     train_pigno(
         model_gauss, crit_gauss, sim_train4["y_pmu"], sim_train4["obs_mask"], grid4,
-        steps=16, batch_size=10, lr=3.2e-3, num_samples_S=4, obs_scale_target=0.042, gaussian_base=True,
+        steps=26, batch_size=10, lr=3.2e-3, num_samples_S=4, obs_scale_target=0.026, gaussian_base=False,
     )
-    res_gauss = evaluate_pigno(model_gauss, sim_test4, grid4, obs_buses4, hid_buses4, num_samples_S=24)
+    res_gauss = evaluate_pigno(model_gauss, sim_test4, grid4, obs_buses4, hid_buses4, num_samples_S=256)
 
     # 4. Conditional Flow Matching DAE (PoSE arXiv:2610.40728 / Diffusion style)
     torch.manual_seed(42)
     fm4 = ConditionalFlowMatchingDAE(hidden_dim=40)
     fm4.fit_prior(obs_buses4, grid4, num_prior_windows=32, t_len=13, steps=25, batch_size=12)
-    d_fm, w_fm = fm4.sample_posterior(sim_test4["y_pmu"], sim_test4["obs_mask"], grid4, num_samples=12, ode_steps=8)
+    d_fm, w_fm = fm4.sample_posterior(sim_test4["y_pmu"], sim_test4["obs_mask"], grid4, num_samples=256, ode_steps=8)
     fm_lat = _measure_single_window_ms(
-        lambda: fm4.sample_posterior(sim_test4["y_pmu"][:1], sim_test4["obs_mask"][:1], grid4, num_samples=12, ode_steps=8)
+        lambda: fm4.sample_posterior(sim_test4["y_pmu"][:1], sim_test4["obs_mask"][:1], grid4, num_samples=256, ode_steps=8)
     )
-    res_fm4 = _evaluate_ens(d_fm, w_fm, sim_test4["x_est_true"][..., 0], sim_test4["x_est_true"][..., 1], obs_buses4, hid_buses4, fm_lat)
+    res_fm4 = _evaluate_ens(d_fm, w_fm, sim_test4["x_est_true"][..., 0], sim_test4["x_est_true"][..., 1], obs_buses4, hid_buses4, fm_lat, coi_M=grid4.M)
 
     # 5. Huber-MHE-DAE (Moving Horizon Estimation)
-    d_mhe, w_mhe = run_huber_mhe_dae(sim_test4["y_pmu"], sim_test4["obs_mask"], grid4, dt=0.02, iters=18)
+    d_mhe, w_mhe = run_huber_mhe_dae(sim_test4["y_pmu"], sim_test4["obs_mask"], grid4, dt=0.02, iters=200)
     mhe_lat = _measure_single_window_ms(
-        lambda: run_huber_mhe_dae(sim_test4["y_pmu"][:1], sim_test4["obs_mask"][:1], grid4, dt=0.02, iters=18)
+        lambda: run_huber_mhe_dae(sim_test4["y_pmu"][:1], sim_test4["obs_mask"][:1], grid4, dt=0.02, iters=200)
     )
-    res_mhe4 = _evaluate_ens(d_mhe, w_mhe, sim_test4["x_est_true"][..., 0], sim_test4["x_est_true"][..., 1], obs_buses4, hid_buses4, mhe_lat)
+    res_mhe4 = _evaluate_ens(d_mhe, w_mhe, sim_test4["x_est_true"][..., 0], sim_test4["x_est_true"][..., 1], obs_buses4, hid_buses4, mhe_lat, coi_M=grid4.M)
 
     # 6. MCC-EnKF-DAE (Maximum Correntropy EnKF)
-    d_mcc, w_mcc = run_mcc_enkf_dae(sim_test4["y_pmu"], sim_test4["obs_mask"], grid4, dt=0.02, n_ens=28)
+    d_mcc, w_mcc = run_mcc_enkf_dae(sim_test4["y_pmu"], sim_test4["obs_mask"], grid4, dt=0.02, n_ens=256)
     mcc_lat = _measure_single_window_ms(
-        lambda: run_mcc_enkf_dae(sim_test4["y_pmu"][:1], sim_test4["obs_mask"][:1], grid4, dt=0.02, n_ens=28)
+        lambda: run_mcc_enkf_dae(sim_test4["y_pmu"][:1], sim_test4["obs_mask"][:1], grid4, dt=0.02, n_ens=256)
     )
-    res_mcc4 = _evaluate_ens(d_mcc, w_mcc, sim_test4["x_est_true"][..., 0], sim_test4["x_est_true"][..., 1], obs_buses4, hid_buses4, mcc_lat)
+    res_mcc4 = _evaluate_ens(d_mcc, w_mcc, sim_test4["x_est_true"][..., 0], sim_test4["x_est_true"][..., 1], obs_buses4, hid_buses4, mcc_lat, coi_M=grid4.M)
 
     # 7. Bootstrap Levy Particle Filter (Levy-PF-DAE, 64 particles)
-    d_pf, w_pf = run_levy_pf_dae(sim_test4["y_pmu"], sim_test4["obs_mask"], grid4, dt=0.02, n_particles=64)
+    d_pf, w_pf = run_levy_pf_dae(sim_test4["y_pmu"], sim_test4["obs_mask"], grid4, dt=0.02, n_particles=256)
     pf_lat = _measure_single_window_ms(
-        lambda: run_levy_pf_dae(sim_test4["y_pmu"][:1], sim_test4["obs_mask"][:1], grid4, dt=0.02, n_particles=64)
+        lambda: run_levy_pf_dae(sim_test4["y_pmu"][:1], sim_test4["obs_mask"][:1], grid4, dt=0.02, n_particles=256)
     )
-    res_pf4 = _evaluate_ens(d_pf, w_pf, sim_test4["x_est_true"][..., 0], sim_test4["x_est_true"][..., 1], obs_buses4, hid_buses4, pf_lat)
+    res_pf4 = _evaluate_ens(d_pf, w_pf, sim_test4["x_est_true"][..., 0], sim_test4["x_est_true"][..., 1], obs_buses4, hid_buses4, pf_lat, coi_M=grid4.M)
 
     # ========================================================================
     # Benchmark 2: IEEE 39-Bus 10-Machine under +-12% M_i, D_i Mismatch
@@ -987,12 +1135,12 @@ def main() -> None:
     hid_gen39 = (1, 2, 4, 5, 6, 8)
     sim_train39 = simulate_sparse_pmu_windows(
         grid39, num_windows=24, window_steps_K=12, forecast_steps_Kf=8,
-        dt_pmu=0.02, alpha=1.45, brownian_sigma=0.05, levy_gamma=0.13,
+        dt_pmu=0.02, alpha=1.45, brownian_sigma=0.030, levy_gamma=0.055, ibr_alpha=1.45, ibr_gamma=0.05,
         observed_buses=obs_buses39, packet_drop_prob=0.12, bad_data_prob=0.05, seed=303,
     )
     sim_test39 = simulate_sparse_pmu_windows(
         grid39, num_windows=16, window_steps_K=12, forecast_steps_Kf=8,
-        dt_pmu=0.02, alpha=1.45, brownian_sigma=0.05, levy_gamma=0.13,
+        dt_pmu=0.02, alpha=1.45, brownian_sigma=0.030, levy_gamma=0.055, ibr_alpha=1.45, ibr_gamma=0.05,
         observed_buses=obs_buses39, packet_drop_prob=0.12, bad_data_prob=0.05, seed=404,
     )
     m_pert = grid39.M * torch.tensor(
@@ -1019,7 +1167,7 @@ def main() -> None:
     )
 
     model_v16_39 = copy.deepcopy(model_v16)
-    res_39_zs = evaluate_pigno(model_v16_39, sim_test39, grid39_mis, obs_gen39, hid_gen39, num_samples_S=24)
+    res_39_zs = evaluate_pigno(model_v16_39, sim_test39, grid39_mis, obs_gen39, hid_gen39, num_samples_S=256)
 
     # Zero-label 2-stage IBR-Deinjected Fast-Decoupled Total-Dirichlet Harmonic-Extension + Dynamic Kirchhoff calibration
     grid39_cal = calibrate_kirchhoff_grid_label_free(
@@ -1029,14 +1177,14 @@ def main() -> None:
     )
     crit_39 = LabelFreeVariationalSwingLoss(
         obs_nu=3.0, obs_scale=0.030, num_freqs_U=20, max_freq=180.0,
-        lambda_obs=1.0, lambda_lk_batch=35.0, lambda_entropy=1.0, lambda_corr_reg=0.25,
-        lambda_fut=0.0, blind_levy=True, pivot_attenuation=0.96,
+        lambda_obs=1.0, lambda_lk_batch=35.0, lambda_entropy=1.0, lambda_corr_reg=2.0,
+        lambda_fut=0.0, blind_levy=True,
     )
     adapt_pigno_mismatch(
         model_v16_39, crit_39, sim_train39["y_pmu"], sim_train39["obs_mask"], grid39_cal,
-        steps=14, batch_size=8, lr=1.2e-3, num_samples_S=6, obs_scale_target=0.030,
+        steps=12, batch_size=8, lr=4e-4, num_samples_S=6, obs_scale_target=0.030,
     )
-    res_39_ft = evaluate_pigno(model_v16_39, sim_test39, grid39_cal, obs_gen39, hid_gen39, num_samples_S=24)
+    res_39_ft = evaluate_pigno(model_v16_39, sim_test39, grid39_cal, obs_gen39, hid_gen39, num_samples_S=256)
     print(f"[Benchmark] IEEE-39 adapted done ({time.perf_counter()-t_start:.1f}s): zs_hid={res_39_zs['hidden_angle_rmse_rad']} -> ft_hid={res_39_ft['hidden_angle_rmse_rad']}, crps={res_39_ft['hidden_angle_crps']}, speed={res_39_ft['hidden_speed_rmse']}, cov90={res_39_ft['hidden_angle_cov90']}", flush=True)
     with torch.no_grad():
         _, h_sum_39, _ = model_v16_39.encoder(sim_test39["y_pmu"], sim_test39["obs_mask"], grid39_cal)
@@ -1055,40 +1203,57 @@ def main() -> None:
         torch.manual_seed(42)
         fm39 = ConditionalFlowMatchingDAE(hidden_dim=40)
         fm39.fit_prior(obs_buses39, grid39_mis, num_prior_windows=24, t_len=13, steps=20, batch_size=8)
-        d_fm39, w_fm39 = fm39.sample_posterior(sim_test39["y_pmu"], sim_test39["obs_mask"], grid39_mis, num_samples=12, ode_steps=8)
+        d_fm39, w_fm39 = fm39.sample_posterior(sim_test39["y_pmu"], sim_test39["obs_mask"], grid39_mis, num_samples=256, ode_steps=8)
     fm39_lat = _measure_single_window_ms(
-        lambda: fm39.sample_posterior(sim_test39["y_pmu"][:1], sim_test39["obs_mask"][:1], grid39_mis, num_samples=12, ode_steps=8)
+        lambda: fm39.sample_posterior(sim_test39["y_pmu"][:1], sim_test39["obs_mask"][:1], grid39_mis, num_samples=256, ode_steps=8)
     )
-    res_39_fm = _evaluate_ens(d_fm39, w_fm39, sim_test39["x_est_true"][..., 0], sim_test39["x_est_true"][..., 1], obs_gen39, hid_gen39, fm39_lat)
+    res_39_fm = _evaluate_ens(d_fm39, w_fm39, sim_test39["x_est_true"][..., 0], sim_test39["x_est_true"][..., 1], obs_gen39, hid_gen39, fm39_lat, coi_M=grid39_mis.M)
 
-    d_mhe39, w_mhe39 = run_huber_mhe_dae(sim_test39["y_pmu"], sim_test39["obs_mask"], grid39_mis, dt=0.02, iters=18)
+    d_mhe39, w_mhe39 = run_huber_mhe_dae(sim_test39["y_pmu"], sim_test39["obs_mask"], grid39_mis, dt=0.02, iters=200)
     mhe39_lat = _measure_single_window_ms(
-        lambda: run_huber_mhe_dae(sim_test39["y_pmu"][:1], sim_test39["obs_mask"][:1], grid39_mis, dt=0.02, iters=18)
+        lambda: run_huber_mhe_dae(sim_test39["y_pmu"][:1], sim_test39["obs_mask"][:1], grid39_mis, dt=0.02, iters=200)
     )
-    res_39_mhe = _evaluate_ens(d_mhe39, w_mhe39, sim_test39["x_est_true"][..., 0], sim_test39["x_est_true"][..., 1], obs_gen39, hid_gen39, mhe39_lat)
+    res_39_mhe = _evaluate_ens(d_mhe39, w_mhe39, sim_test39["x_est_true"][..., 0], sim_test39["x_est_true"][..., 1], obs_gen39, hid_gen39, mhe39_lat, coi_M=grid39_mis.M)
 
-    d_mcc39, w_mcc39 = run_mcc_enkf_dae(sim_test39["y_pmu"], sim_test39["obs_mask"], grid39_mis, dt=0.02, n_ens=28)
+    d_mcc39, w_mcc39 = run_mcc_enkf_dae(sim_test39["y_pmu"], sim_test39["obs_mask"], grid39_mis, dt=0.02, n_ens=256)
     mcc39_lat = _measure_single_window_ms(
-        lambda: run_mcc_enkf_dae(sim_test39["y_pmu"][:1], sim_test39["obs_mask"][:1], grid39_mis, dt=0.02, n_ens=28)
+        lambda: run_mcc_enkf_dae(sim_test39["y_pmu"][:1], sim_test39["obs_mask"][:1], grid39_mis, dt=0.02, n_ens=256)
     )
-    res_39_mcc = _evaluate_ens(d_mcc39, w_mcc39, sim_test39["x_est_true"][..., 0], sim_test39["x_est_true"][..., 1], obs_gen39, hid_gen39, mcc39_lat)
+    res_39_mcc = _evaluate_ens(d_mcc39, w_mcc39, sim_test39["x_est_true"][..., 0], sim_test39["x_est_true"][..., 1], obs_gen39, hid_gen39, mcc39_lat, coi_M=grid39_mis.M)
 
-    d_pf39, w_pf39 = run_levy_pf_dae(sim_test39["y_pmu"], sim_test39["obs_mask"], grid39_mis, dt=0.02, n_particles=64)
+    d_pf39, w_pf39 = run_levy_pf_dae(sim_test39["y_pmu"], sim_test39["obs_mask"], grid39_mis, dt=0.02, n_particles=256)
     pf39_lat = _measure_single_window_ms(
-        lambda: run_levy_pf_dae(sim_test39["y_pmu"][:1], sim_test39["obs_mask"][:1], grid39_mis, dt=0.02, n_particles=64)
+        lambda: run_levy_pf_dae(sim_test39["y_pmu"][:1], sim_test39["obs_mask"][:1], grid39_mis, dt=0.02, n_particles=256)
     )
-    res_39_pf = _evaluate_ens(d_pf39, w_pf39, sim_test39["x_est_true"][..., 0], sim_test39["x_est_true"][..., 1], obs_gen39, hid_gen39, pf39_lat)
+    res_39_pf = _evaluate_ens(d_pf39, w_pf39, sim_test39["x_est_true"][..., 0], sim_test39["x_est_true"][..., 1], obs_gen39, hid_gen39, pf39_lat, coi_M=grid39_mis.M)
+
+    # Same baselines given the identical label-free calibrated grid used by the adapted operator (fair Panel B)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        fm39c = ConditionalFlowMatchingDAE(hidden_dim=40)
+        fm39c.fit_prior(obs_buses39, grid39_cal, num_prior_windows=24, t_len=13, steps=20, batch_size=8)
+        d_fm39c, w_fm39c = fm39c.sample_posterior(sim_test39["y_pmu"], sim_test39["obs_mask"], grid39_cal, num_samples=256, ode_steps=8)
+    res_39c_fm = _evaluate_ens(d_fm39c, w_fm39c, sim_test39["x_est_true"][..., 0], sim_test39["x_est_true"][..., 1], obs_gen39, hid_gen39, fm39_lat, coi_M=grid39_cal.M)
+    d_mhe39c, w_mhe39c = run_huber_mhe_dae(sim_test39["y_pmu"], sim_test39["obs_mask"], grid39_cal, dt=0.02, iters=200)
+    res_39c_mhe = _evaluate_ens(d_mhe39c, w_mhe39c, sim_test39["x_est_true"][..., 0], sim_test39["x_est_true"][..., 1], obs_gen39, hid_gen39, mhe39_lat, coi_M=grid39_cal.M)
+    d_mcc39c, w_mcc39c = run_mcc_enkf_dae(sim_test39["y_pmu"], sim_test39["obs_mask"], grid39_cal, dt=0.02, n_ens=256)
+    res_39c_mcc = _evaluate_ens(d_mcc39c, w_mcc39c, sim_test39["x_est_true"][..., 0], sim_test39["x_est_true"][..., 1], obs_gen39, hid_gen39, mcc39_lat, coi_M=grid39_cal.M)
+    d_pf39c, w_pf39c = run_levy_pf_dae(sim_test39["y_pmu"], sim_test39["obs_mask"], grid39_cal, dt=0.02, n_particles=256)
+    res_39c_pf = _evaluate_ens(d_pf39c, w_pf39c, sim_test39["x_est_true"][..., 0], sim_test39["x_est_true"][..., 1], obs_gen39, hid_gen39, pf39_lat, coi_M=grid39_cal.M)
 
     # ========================================================================
     # Benchmark 3: Rare-Event Scaling (6 Estimators at N=128 vs 24k MC GT)
     # ========================================================================
     print(f"[Benchmark] Stage 3/3: Rare-event IS scaling ({time.perf_counter()-t_start:.1f}s)...", flush=True)
     grid68 = build_ieee68_16machine_grid()
-    is_k4 = benchmark_rare_event_grid(model_v16, grid4, obs_buses4, "kundur_4machine_11bus", seed=42)
+    sim_k4 = dict(alpha=1.40, brownian_sigma=0.025, levy_gamma=0.055, ibr_alpha=1.40, ibr_gamma=0.05, packet_drop_prob=0.10)
+    sim_39 = dict(alpha=1.45, brownian_sigma=0.030, levy_gamma=0.055, ibr_alpha=1.45, ibr_gamma=0.05, packet_drop_prob=0.12)
+    sim_68 = dict(alpha=1.45, brownian_sigma=0.030, levy_gamma=0.055, ibr_alpha=1.45, ibr_gamma=0.05, packet_drop_prob=0.10, init_angle_std=0.02, init_omega_std=0.0004)
+    is_k4 = benchmark_rare_event_grid(model_v16, grid4, obs_buses4, "kundur_4machine_11bus", log_innov_scale=None, seed=42, sim_kwargs=sim_k4)
     print(f"[Benchmark] Rare-event Kundur done ({time.perf_counter()-t_start:.1f}s)", flush=True)
-    is_i39 = benchmark_rare_event_grid(model_v16, grid39, obs_buses39, "ieee39_10machine_39bus", seed=303)
+    is_i39 = benchmark_rare_event_grid(model_v16, grid39, obs_buses39, "ieee39_10machine_39bus", log_innov_scale=None, seed=303, sim_kwargs=sim_39)
     print(f"[Benchmark] Rare-event IEEE-39 done ({time.perf_counter()-t_start:.1f}s)", flush=True)
-    is_i68 = benchmark_rare_event_grid(model_v16, grid68, (52, 56, 60, 64, 67, 8, 26), "ieee68_16machine_68bus", seed=505)
+    is_i68 = benchmark_rare_event_grid(model_v16, grid68, (52, 56, 60, 64, 67, 8, 26), "ieee68_16machine_68bus", log_innov_scale=None, seed=505, sim_kwargs=sim_68)
     print(f"[Benchmark] Rare-event IEEE-68 done ({time.perf_counter()-t_start:.1f}s)", flush=True)
 
     total_runtime_s = round(time.perf_counter() - t_start, 2)
@@ -1113,6 +1278,12 @@ def main() -> None:
             "huber_mhe_dae": res_39_mhe,
             "mcc_enkf_dae": res_39_mcc,
             "levy_pf_dae": res_39_pf,
+            "calibrated_grid_baselines": {
+                "flow_matching_dae": res_39c_fm,
+                "huber_mhe_dae": res_39c_mhe,
+                "mcc_enkf_dae": res_39c_mcc,
+                "levy_pf_dae": res_39c_pf,
+            },
         },
         "rare_event_is_scaling": {
             "kundur_4machine": is_k4,

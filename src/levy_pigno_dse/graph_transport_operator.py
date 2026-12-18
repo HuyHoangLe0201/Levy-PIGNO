@@ -58,7 +58,17 @@ def _get_gen_kirchhoff_ops(grid: PowerGridParameters) -> Tuple[Tensor, Tensor, T
 
     meta = (int(g_mat.shape[0]), str(g_mat.device), str(g_mat.dtype))
     for meta_ref, (g_ref, b_ref), out_ref in _GEN_GRAPH_CACHE:
-        if meta_ref == meta and torch.equal(g_ref, g_mat) and torch.equal(b_ref, b_mat):
+        if (
+            meta_ref == meta
+            and g_ref.shape == g_mat.shape
+            and b_ref.shape == b_mat.shape
+            and g_ref.dtype == g_mat.dtype
+            and b_ref.dtype == b_mat.dtype
+            and g_ref.device == g_mat.device
+            and b_ref.device == b_mat.device
+            and torch.equal(g_ref, g_mat)
+            and torch.equal(b_ref, b_mat)
+        ):
             return tuple(x.clone() for x in out_ref)  # type: ignore[return-value]
 
     r_eff_gen = compute_kirchhoff_effective_resistance(g_mat, b_mat)
@@ -102,7 +112,17 @@ def _get_bus_kirchhoff_ops(grid: PowerGridParameters) -> Tuple[Tensor, Tensor, T
 
     meta = (n_b, str(g_mat.device), str(g_mat.dtype))
     for meta_ref, (g_ref, b_ref), out_ref in _BUS_GRAPH_CACHE:
-        if meta_ref == meta and torch.equal(g_ref, g_mat) and torch.equal(b_ref, b_mat):
+        if (
+            meta_ref == meta
+            and g_ref.shape == g_mat.shape
+            and b_ref.shape == b_mat.shape
+            and g_ref.dtype == g_mat.dtype
+            and b_ref.dtype == b_mat.dtype
+            and g_ref.device == g_mat.device
+            and b_ref.device == b_mat.device
+            and torch.equal(g_ref, g_mat)
+            and torch.equal(b_ref, b_mat)
+        ):
             return tuple(x.clone() for x in out_ref)  # type: ignore[return-value]
 
     y_mag = torch.sqrt(g_mat ** 2 + b_mat ** 2)
@@ -258,7 +278,8 @@ class AlphaStudentTMixtureBase(nn.Module):
 
         half_shape = (shape[0], half_s, *shape[2:])
         ranks = torch.argsort(torch.rand(half_shape, generator=generator, device=device, dtype=dtype), dim=1)
-        xi = 0.08 + 0.84 * torch.rand(half_shape, generator=generator, device=device, dtype=dtype)
+        # Full-stratum uniform jitter keeps the exact p_Z marginal (no tail truncation)
+        xi = torch.rand(half_shape, generator=generator, device=device, dtype=dtype)
         u_pos = 0.5 + 0.5 * (ranks.to(dtype) + xi) / float(half_s)
         mag = self.icdf(u_pos, pi_override=0.0 if gaussian_only else None)
         signs = torch.where(
@@ -367,17 +388,18 @@ class BipartiteDAEGATEncoder(nn.Module):
         laplace_mismatch_infl_weight: float = 1.0,
         laplace_residual_noise_floor: float = 0.0135,
         laplace_spectral_pass2: bool = True,
-        laplace_pass2_cal_sigma_0: float = 0.75,
+        laplace_pass2_cal_sigma_0: float = 0.35,
         laplace_pass2_cal_fisher_ref: float = 4.0,
         laplace_zs_harmonic_weight: float = 2.50,
         laplace_equipartition_prior: bool = True,
         laplace_homotopy_thresh: float = 0.35,
-        laplace_self_cal_shift_deadzone: float = 0.175,
+        laplace_self_cal_shift_deadzone: float = 0.22,
         laplace_self_cal_shift_scale: float = 0.035,
         laplace_self_cal_dirichlet_weight: float = 0.025,
         laplace_self_cal_reg_weight: float = 0.005,
         laplace_self_cal_iters: int = 8,
         laplace_bdry_inertia_cap: Optional[float] = 13.5,
+        laplace_cov_use_pass2_infl: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_dim = hidden_dim
@@ -407,6 +429,7 @@ class BipartiteDAEGATEncoder(nn.Module):
         self.laplace_self_cal_reg_weight = laplace_self_cal_reg_weight
         self.laplace_self_cal_iters = laplace_self_cal_iters
         self.laplace_bdry_inertia_cap = laplace_bdry_inertia_cap
+        self.laplace_cov_use_pass2_infl = laplace_cov_use_pass2_infl
         self.parity_gate = KinematicKirchhoffParityGate(
             cauchy_scale=cauchy_scale, boundary_weight=parity_boundary_weight
         )
@@ -444,14 +467,19 @@ class BipartiteDAEGATEncoder(nn.Module):
         device, dtype = grid.M.device, grid.M.dtype
         feat = torch.zeros(n_b, 6, device=device, dtype=dtype)
         gen_idx = grid.gen_buses if grid.gen_buses is not None else torch.arange(grid.num_generators, device=device)
-        feat[gen_idx, 0] = 1.0
+        gen_count = torch.zeros(n_b, device=device, dtype=dtype)
+        gen_count.index_add_(0, gen_idx, torch.ones(gen_idx.shape[0], device=device, dtype=dtype))
+        feat[:, 0] = (gen_count > 0.0).to(dtype)
         if grid.ibr_buses is not None and grid.ibr_buses.numel() > 0:
             feat[grid.ibr_buses, 1] = 1.0
-        feat[gen_idx, 2] = torch.log1p(grid.M) * 0.25
-        feat[gen_idx, 3] = grid.D / torch.clamp(grid.M, min=1.0)
-        feat[gen_idx, 4] = grid.P_m / torch.clamp(grid.M, min=1.0)
+        gen_vals = torch.zeros(grid.num_generators, 4, device=device, dtype=dtype)
+        gen_vals[:, 0] = torch.log1p(grid.M) * 0.25
+        gen_vals[:, 1] = grid.D / torch.clamp(grid.M, min=1.0)
+        gen_vals[:, 2] = grid.P_m / torch.clamp(grid.M, min=1.0)
         if grid.x_d_prime is not None:
-            feat[gen_idx, 5] = 0.2 / torch.clamp(grid.x_d_prime, min=0.05)
+            gen_vals[:, 3] = 0.2 / torch.clamp(grid.x_d_prime, min=0.05)
+        feat[:, 2:].index_add_(0, gen_idx, gen_vals)
+        feat[:, 2:] = feat[:, 2:] / torch.clamp(gen_count.unsqueeze(-1), min=1.0)
         return feat.view(1, 1, n_b, 6).expand(bsz, t_len, n_b, 6)
 
     def precompute_anchor(
@@ -490,6 +518,7 @@ class BipartiteDAEGATEncoder(nn.Module):
                 self_cal_reg_weight=self.laplace_self_cal_reg_weight,
                 self_cal_iters=self.laplace_self_cal_iters,
                 bdry_inertia_cap=self.laplace_bdry_inertia_cap,
+                cov_use_pass2_infl=getattr(self, "laplace_cov_use_pass2_infl", False),
             )
         else:
             delta_anc, omega_anc, du_anc = compute_dae_swing_anchor(
@@ -534,7 +563,10 @@ class BipartiteDAEGATEncoder(nn.Module):
         sig_exp = 10.0 * sigma_anc_0.unsqueeze(1).expand(bsz, t_len, -1)
         anc_gen = torch.stack([delta_anc - delta_eq.view(1, 1, -1), omega_anc, sig_exp], dim=-1)  # [B, T, Ng, 3]
         anc_bus = y_pmu.new_zeros(bsz, t_len, n_b, 3)
-        anc_bus.scatter_(2, gen_idx.view(1, 1, -1, 1).expand(bsz, t_len, -1, 3), anc_gen)
+        anc_bus.scatter_add_(2, gen_idx.view(1, 1, -1, 1).expand(bsz, t_len, -1, 3), anc_gen)
+        gen_count = y_pmu.new_zeros(n_b)
+        gen_count.index_add_(0, gen_idx, y_pmu.new_ones(gen_idx.shape[0]))
+        anc_bus = anc_bus / torch.clamp(gen_count, min=1.0).view(1, 1, n_b, 1)
 
         node_seq = torch.cat([y_clean, y_dev, y_imp_dev, obs_mask, phys, anc_bus], dim=-1)  # [B, T, Nb, F]
         # Independent 1D conv over time T per bus (invariant to Nb and T!)
@@ -941,6 +973,8 @@ class SpectralKirchhoffSpatialCouplingLayer(nn.Module):
         self, cond_dim: int, hidden_dim: int = 32, beta_bound: float = 0.65, scale_bound: float = 0.25
     ) -> None:
         super().__init__()
+        if not (0.0 <= beta_bound < 1.0):
+            raise ValueError(f"beta_bound must lie in [0, 1), got {beta_bound}")
         self.beta_bound = beta_bound
         self.scale_bound = scale_bound
         self.beta_net = nn.Sequential(
@@ -1174,12 +1208,12 @@ class LevyPIGNO(nn.Module):
         laplace_mismatch_infl_weight: float = 1.0,
         laplace_residual_noise_floor: float = 0.0135,
         laplace_spectral_pass2: bool = True,
-        laplace_pass2_cal_sigma_0: float = 0.75,
+        laplace_pass2_cal_sigma_0: float = 0.35,
         laplace_pass2_cal_fisher_ref: float = 4.0,
         laplace_zs_harmonic_weight: float = 2.50,
         laplace_equipartition_prior: bool = True,
         laplace_homotopy_thresh: float = 0.35,
-        laplace_self_cal_shift_deadzone: float = 0.175,
+        laplace_self_cal_shift_deadzone: float = 0.22,
         laplace_self_cal_shift_scale: float = 0.035,
         laplace_self_cal_dirichlet_weight: float = 0.025,
         laplace_self_cal_reg_weight: float = 0.005,
@@ -1315,7 +1349,8 @@ class LevyPIGNO(nn.Module):
         nn.init.zeros_(self.correction_net[-1].weight)
         nn.init.zeros_(self.correction_net[-1].bias)
         # Learnable global physical innovation scale (dimension-free & permutation-equivariant)
-        self.log_innov_scale = nn.Parameter(torch.tensor(-4.2))
+        init_log_scale = -4.2 - 0.5 * math.log(max(float(grid.omega_0), 1.0))
+        self.log_innov_scale = nn.Parameter(torch.tensor(init_log_scale))
 
     @staticmethod
     def stereographic_compress_vec(v: Tensor) -> Tensor:
@@ -1368,8 +1403,13 @@ class LevyPIGNO(nn.Module):
                 torch.clamp(self.init_sigma_scale * eff_sig_d, min=0.0035, max=0.38)
             ).unsqueeze(1).unsqueeze(-1)
             inv_sqrt_m = torch.sqrt(13.0 / torch.clamp(grid.M, min=1.0)).unsqueeze(0)
+            inv_sqrt_w0 = 1.0 / math.sqrt(max(float(grid.omega_0), 1e-6))
             s_pre_w = torch.log(
-                torch.clamp((1.55 * self.init_sigma_scale) * sigma_anchor_0 * inv_sqrt_m, min=0.008, max=0.088)
+                torch.clamp(
+                    (1.55 * self.init_sigma_scale) * sigma_anchor_0 * inv_sqrt_m * inv_sqrt_w0,
+                    min=0.008 * inv_sqrt_w0,
+                    max=0.088 * inv_sqrt_w0,
+                )
             ).unsqueeze(1).unsqueeze(-1)
             x_d_raw = x[..., 0] * torch.exp(s_pre_d)
             x_d_coi = x_d_raw - torch.sum(x_d_raw * w_m, dim=-2, keepdim=True)

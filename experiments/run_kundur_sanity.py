@@ -134,7 +134,7 @@ def main() -> None:
         lambda_fut=t_cfg["lambda_fut"],
         blind_levy=t_cfg["blind_levy"],
         obs_mult_ref=t_cfg["obs_mult_ref"],
-        pivot_attenuation=t_cfg.get("pivot_attenuation", 0.96),
+        pivot_attenuation=t_cfg.get("pivot_attenuation", 1.0),
     )
 
     n_train = sim_train["y_pmu"].shape[0]

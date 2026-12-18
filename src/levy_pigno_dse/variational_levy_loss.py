@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -56,7 +56,7 @@ class TailMatchedStableLogPrior(nn.Module):
 class StudentTObservationLoss(nn.Module):
     """Robust Student-t NLL on masked sparse terminal DAE bus PMU observables [V_re, V_im, P, Q] ONLY."""
 
-    def __init__(self, nu: float = 3.0, scale: float = 0.042) -> None:
+    def __init__(self, nu: float = 3.0, scale: Union[float, Sequence[float], Tensor] = 0.042) -> None:
         super().__init__()
         self.nu = nu
         self.scale = scale
@@ -67,14 +67,19 @@ class StudentTObservationLoss(nn.Module):
         y_pmu: Tensor,
         obs_mask: Tensor,
         sum_per_sample: bool = False,
-        scale_override: Optional[float] = None,
+        scale_override: Optional[Union[float, Sequence[float], Tensor]] = None,
     ) -> Tensor:
         # y_pmu_pred: [B, S, K+1, Nb, C]; y_pmu: [B, K+1, Nb, C]; obs_mask: [B, K+1, Nb, 1]
         eff_scale = self.scale if scale_override is None else scale_override
+        if isinstance(eff_scale, (float, int)):
+            scale_sq: Union[float, Tensor] = float(eff_scale) ** 2
+        else:
+            s_t = torch.as_tensor(eff_scale, device=y_pmu_pred.device, dtype=y_pmu_pred.dtype)
+            scale_sq = (s_t.view(1, 1, 1, 1, -1)) ** 2
         y_exp = y_pmu.unsqueeze(1)
         mask_exp = obs_mask.unsqueeze(1)
         diff_sq = ((y_pmu_pred - y_exp) * mask_exp) ** 2  # [B, S, K+1, Nb, C]
-        nll = 0.5 * (self.nu + 1.0) * torch.log1p(diff_sq / (self.nu * (eff_scale ** 2)))
+        nll = 0.5 * (self.nu + 1.0) * torch.log1p(diff_sq / (self.nu * scale_sq))
         total_nll = torch.sum(nll * mask_exp)
         if sum_per_sample:
             bsz, n_s = y_pmu_pred.shape[0], y_pmu_pred.shape[1]
@@ -97,6 +102,7 @@ class BatchMarginalLevyKhintchineLoss(nn.Module):
         multi_scale: bool = True,
         obs_mult_ref: float = 1.0,
         pivot_attenuation: float = 1.0,
+        enable_pivot_loss: bool = True,
     ) -> None:
         super().__init__()
         self.alpha = alpha
@@ -105,6 +111,7 @@ class BatchMarginalLevyKhintchineLoss(nn.Module):
         self.multi_scale = multi_scale
         self.obs_mult_ref = obs_mult_ref
         self.pivot_attenuation = pivot_attenuation
+        self.enable_pivot_loss = enable_pivot_loss
         freqs = torch.linspace(4.0, max_freq, num_freqs_U)
         self.register_buffer("freqs", freqs)
         weights = torch.exp(-0.5 * (freqs / (0.55 * max_freq)) ** 2)
@@ -187,15 +194,17 @@ class BatchMarginalLevyKhintchineLoss(nn.Module):
         emp_ratio = torch.mean(a2_20, dim=0) / torch.clamp(torch.mean(a2_15, dim=0), min=1e-5)
         th_ratio = ((4.0 - (2.0 ** a)) / torch.clamp(2.25 - (1.5 ** a), min=1e-5)).squeeze(0)
         q_th = (
-            self.pivot_attenuation * torch.sqrt((0.70 * sig * math.sqrt(dt)) ** 2 + (gam * (dt ** (1.0 / a))) ** 2)
+            self.pivot_attenuation
+            * _abs_quantile_gauss_stable(sig * math.sqrt(dt), gam * (dt ** (1.0 / a)), a, p=0.52)
         ).clamp(min=1e-6)
         l_piv = (torch.log(q_emp) - torch.log(q_th)).squeeze(0) ** 2
 
+        piv_term = 0.042 * l_piv
         per_node = (
             0.05 * ((emp_ratio - th_ratio) ** 2)
             + 0.04 * torch.mean((a2_15 - a2_th15) ** 2 + (a2_20 - a2_th20) ** 2, dim=0)
             + 0.03 * torch.mean((psi_1 - psi1_th) ** 2, dim=0)
-            + 0.042 * l_piv
+            + piv_term
         )
         return torch.mean(obs_weights * per_node)
 
@@ -239,7 +248,9 @@ class BatchMarginalLevyKhintchineLoss(nn.Module):
             loss_2 = self._scale_discrepancy(d_u_2, 2.0 * dt, a_d, s_d, g_d, obs_weights=obs_weights)
             loss = 0.5 * (loss + loss_2)
 
-        if alpha_hat is not None and alpha_node.requires_grad:
+        # enable_pivot_loss=False ablates the whole ratio M-step (pivot, cross-ratio and annihilator terms),
+        # leaving the pure ECF E-step.
+        if self.enable_pivot_loss and alpha_hat is not None and alpha_node.requires_grad:
             if sigma_innov_mult is not None:
                 m_epist = torch.clamp(
                     (sigma_innov_mult.detach() / self.obs_mult_ref).permute(0, 2, 1), min=1.0
@@ -257,6 +268,37 @@ class BatchMarginalLevyKhintchineLoss(nn.Module):
         return loss
 
 
+_GP_U = None
+
+
+def _abs_quantile_gauss_stable(
+    sig_sd: Tensor, gam_sc: Tensor, alpha: Tensor, p: float = 0.52, newton_iters: int = 6
+) -> Tensor:
+    """Exact p-quantile of |sig_sd * N(0,1) + gam_sc * S_alpha| (char. fn exp(-u^2 sig^2/2 - |gam u|^alpha)).
+
+    Uses the Gil-Pelaez inversion F(x) = (2/pi) int_0^inf sin(u x)/u phi(u) du on the scale-normalized
+    variable, solved by differentiable Newton steps so gradients flow to (sigma, gamma, alpha).
+    """
+    global _GP_U
+    dtype, device = gam_sc.dtype, gam_sc.device
+    s_tot = torch.sqrt(sig_sd ** 2 + gam_sc ** 2).clamp(min=1e-12)
+    rs = (sig_sd / s_tot).to(torch.float64)
+    rg = (gam_sc / s_tot).to(torch.float64)
+    a64 = alpha.to(torch.float64)
+    if _GP_U is None or _GP_U.device != device:
+        _GP_U = torch.linspace(1e-6, 60.0, 6001, dtype=torch.float64, device=device)
+    u = _GP_U.view(-1, *([1] * rs.dim()))
+    du = float(_GP_U[1] - _GP_U[0])
+    phi = torch.exp(-0.5 * (rs * u) ** 2 - (rg * u).pow(a64))
+    # Initial guess: Gaussian-equivalent scale
+    x = torch.full_like(rs, 0.70)
+    for _ in range(newton_iters):
+        cdf = (2.0 / math.pi) * torch.trapezoid(torch.sin(u * x) / u * phi, dx=du, dim=0)
+        pdf = (2.0 / math.pi) * torch.trapezoid(torch.cos(u * x) * phi, dx=du, dim=0)
+        x = torch.clamp(x - (cdf - p) / pdf.clamp(min=1e-6), min=1e-3, max=50.0)
+    return (x.to(dtype) * s_tot)
+
+
 class LabelFreeVariationalSwingLoss(nn.Module):
     """Normalized Bayes Path ELBO + Multi-Scale Blind Levy-Khintchine physics loss (no hidden labels)."""
 
@@ -266,7 +308,7 @@ class LabelFreeVariationalSwingLoss(nn.Module):
         brownian_sigma: float = 0.04,
         levy_gamma: float = 0.10,
         obs_nu: float = 3.0,
-        obs_scale: float = 0.042,
+        obs_scale: Union[float, Sequence[float], Tensor] = 0.042,
         num_freqs_U: int = 32,
         max_freq: float = 180.0,
         lambda_obs: float = 1.0,
@@ -280,6 +322,7 @@ class LabelFreeVariationalSwingLoss(nn.Module):
         init_omega_scale: float = 0.05,
         obs_mult_ref: float = 1.0,
         pivot_attenuation: float = 1.0,
+        enable_pivot_loss: bool = True,
     ) -> None:
         super().__init__()
         self.blind_levy = blind_levy
@@ -296,6 +339,7 @@ class LabelFreeVariationalSwingLoss(nn.Module):
             multi_scale=True,
             obs_mult_ref=obs_mult_ref,
             pivot_attenuation=pivot_attenuation,
+            enable_pivot_loss=enable_pivot_loss,
         )
         self.lambda_obs = lambda_obs
         self.lambda_angle = lambda_angle
@@ -325,13 +369,14 @@ class LabelFreeVariationalSwingLoss(nn.Module):
 
     def _init_prior_nll(self, delta_0: Tensor, omega_0: Tensor, grid: PowerGridParameters) -> Tensor:
         delta_eq = grid.delta_eq if grid.delta_eq is not None else torch.zeros_like(grid.M)
+        eff_w_scale = self.init_omega_scale / math.sqrt(max(float(grid.omega_0), 1e-6))
         d_err = (delta_0 - delta_eq.view(1, 1, -1)) / self.init_angle_scale
-        w_err = omega_0 / self.init_omega_scale
+        w_err = omega_0 / eff_w_scale
         # Normalized Student-t(nu=4) prior summed over Ng generators, averaged over (B, S)
         nu = 4.0
         log_c = math.lgamma(0.5 * (nu + 1.0)) - math.lgamma(0.5 * nu) - 0.5 * math.log(nu * math.pi)
         nll_d = -log_c + 0.5 * (nu + 1.0) * torch.log1p((d_err ** 2) / nu) + math.log(self.init_angle_scale)
-        nll_w = -log_c + 0.5 * (nu + 1.0) * torch.log1p((w_err ** 2) / nu) + math.log(self.init_omega_scale)
+        nll_w = -log_c + 0.5 * (nu + 1.0) * torch.log1p((w_err ** 2) / nu) + math.log(eff_w_scale)
         return torch.mean(torch.sum(nll_d + nll_w, dim=-1))
 
     def forward(
@@ -341,7 +386,7 @@ class LabelFreeVariationalSwingLoss(nn.Module):
         obs_mask: Tensor,
         grid: PowerGridParameters,
         dt: float,
-        obs_scale_override: Optional[float] = None,
+        obs_scale_override: Optional[Union[float, Sequence[float], Tensor]] = None,
     ) -> Dict[str, Tensor]:
         delta_est = model_out["delta_est"]
         omega_est = model_out["omega_est"]
