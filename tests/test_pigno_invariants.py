@@ -3425,6 +3425,40 @@ def test_coi_invariant_tef_and_physical_60hz_dissipation() -> None:
     assert v_hist[-1] < v_hist[0] and max(v_hist[i + 1] - v_hist[i] for i in range(len(v_hist) - 1)) < 1e-5
 
 
+def test_log_domain_ess_underflow_guard_and_nocv_metric() -> None:
+    """Test 49: Log-domain ESS remains in [1, N] under weight underflow (NPCC full-space) and exposes p_instab_est_nocv."""
+    from levy_pigno_dse.power_grid_levy_sde import build_npcc140_48machine_grid
+
+    torch.manual_seed(49)
+    grid4 = build_kundur_4machine_grid()
+    grid140 = build_npcc140_48machine_grid()
+    model = LevyPIGNO(
+        grid=grid4, window_steps_K=8, forecast_steps_Kf=8,
+        encoder_hidden_dim=16, gat_heads=2, gat_layers=1, laplace_spectral_pass2=True,
+    )
+    with torch.no_grad():
+        model.log_innov_scale.copy_(torch.tensor(-2.25))
+
+    x140 = torch.stack([grid140.delta_eq.unsqueeze(0), torch.zeros(1, grid140.num_generators)], dim=-1)
+    h140 = torch.zeros(1, grid140.num_generators, 16)
+    fs = CUEPBigJumpMixtureIS(tilted_nu=1.35, mode="full_space", dt_pmu=0.02)
+    res_fs = fs.estimate_rare_event(model, grid140, x140, h140, num_is_samples=128, seed=100)
+    ess_fs = float(res_fs["ess"].item())
+    assert 1.0 <= ess_fs <= 128.0 + 1e-5, f"Log-domain ESS out of [1, N]: {ess_fs}"
+
+    bjp = CUEPBigJumpMixtureIS(
+        tilted_nu=1.35, shift_step=1.20, defensive_eta=0.70, mode="bjp_mixture",
+        owen_zhou_cv=True, analytical_union_cv=True, coherent_double_union_cv=True,
+        independent_cv_blocks=True, dt_pmu=0.02,
+    )
+    x4 = torch.stack([grid4.delta_eq.unsqueeze(0), torch.zeros(1, 4)], dim=-1)
+    h4 = torch.zeros(1, 4, 16)
+    res_bjp = bjp.estimate_rare_event(model, grid4, x4, h4, num_is_samples=128, seed=100)
+    assert "p_instab_est_nocv" in res_bjp
+    assert 1.0 <= float(res_bjp["ess"].item()) <= 128.0 + 1e-5
+
+
+
 
 
 

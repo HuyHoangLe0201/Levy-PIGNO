@@ -632,7 +632,9 @@ class CUEPBigJumpMixtureIS:
                     pair_ratio = r2_mat[:, d1_pairs] * r2_mat[:, d2_pairs]
                     mix_ratio = mix_ratio + eta_2_eff * torch.sum(varpi.unsqueeze(0) * pair_ratio, dim=-1)
 
-                weights = 1.0 / torch.clamp(mix_ratio, min=eta_0_eff)
+                mix_clamped = torch.clamp(mix_ratio, min=eta_0_eff)
+                log_weights = -torch.log(mix_clamped)
+                weights = 1.0 / mix_clamped
 
                 delta_fut, omega_fut, _ = model.forward_fut(z_samples, x_last_nodes, h_nodes, grid)
                 _, is_event, tau_bdry = self._evaluate_boundary_crossing(
@@ -677,11 +679,13 @@ class CUEPBigJumpMixtureIS:
                     ),
                     dim=-1,
                 )
-                weights = torch.exp(log_p_sub - log_q_sub)
+                log_weights = log_p_sub - log_q_sub
+                weights = torch.exp(log_weights)
 
         with torch.no_grad():
             prod_ew = is_event * weights
-            p_instab_est_untruncated = torch.mean(prod_ew)
+            p_instab_est_nocv = torch.mean(prod_ew)
+            p_instab_est_untruncated = p_instab_est_nocv
             truncation_triggered = False
             if self.mode == "bjp_mixture" and (self.analytical_union_cv or self.owen_zhou_cv) and num_is_samples >= 8:
                 if use_two_blocks:
@@ -788,7 +792,8 @@ class CUEPBigJumpMixtureIS:
                 p_instab_est = torch.mean(prod_ew)
                 p_instab_est_untruncated = p_instab_est
                 std_err = torch.std(prod_ew, unbiased=False) / math.sqrt(max(1, num_is_samples))
-            ess = (torch.sum(weights) ** 2) / torch.clamp(torch.sum(weights ** 2), min=1e-12)
+            w_norm = torch.softmax(log_weights.to(torch.float64), dim=0)
+            ess = (1.0 / torch.sum(w_norm ** 2)).to(weights.dtype)
             event_mass = torch.sum(prod_ew)
             expected_tau = (
                 torch.sum(prod_ew * tau_bdry) / torch.clamp(event_mass, min=1e-12)
@@ -798,6 +803,7 @@ class CUEPBigJumpMixtureIS:
 
         return {
             "p_instab_est": p_instab_est,
+            "p_instab_est_nocv": p_instab_est_nocv,
             "p_instab_est_untruncated": p_instab_est_untruncated,
             "truncation_triggered": truncation_triggered,
             "std_err": std_err,
