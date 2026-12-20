@@ -1434,7 +1434,13 @@ def _solve_coi_equilibrium(
         if float(torch.max(torch.abs(r))) < tol:
             break
         jac = torch.autograd.functional.jacobian(lambda s: _resid(d + q @ s), torch.zeros(n_g - 1, dtype=torch.float64))
-        step = torch.linalg.solve(jac, -r)
+        try:
+            step = torch.linalg.solve(jac, -r)
+        except RuntimeError:
+            step = torch.linalg.pinv(jac) @ (-r)
+            step = torch.clamp(step, min=-0.5, max=0.5)
+        if not bool(torch.isfinite(step).all().item()):
+            break
         d = to_coi_coordinates((d + q @ step).unsqueeze(0), m64).squeeze(0)
     return d.to(dtype)
 
