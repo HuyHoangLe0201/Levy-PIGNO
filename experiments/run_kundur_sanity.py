@@ -1,4 +1,4 @@
-"""Kundur 4-machine 11-bus DAE mini-batch sanity training & held-out Bayes calibration check (Levy-PIGNO v16)."""
+"""Kundur 4-machine 11-bus DAE mini-batch sanity training & held-out Bayes calibration check (Levy-PIGNO)."""
 
 from __future__ import annotations
 

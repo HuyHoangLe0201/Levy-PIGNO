@@ -763,22 +763,60 @@ class CUEPBigJumpMixtureIS:
                             hit_union = (
                                 (z_mat64 >= z_thr_p.unsqueeze(0)) | (z_mat64 <= -z_thr_n.unsqueeze(0))
                             ).any(dim=-1).to(torch.float64)
-                        cv_vec = hit_union * weights.to(torch.float64) - mu_union
-                        ridge = 1e-3
+                        if self.owen_zhou_cv:
+                            cv_mat = torch.stack(
+                                [
+                                    hit_union * weights.to(torch.float64) - mu_union,
+                                    (weights - 1.0).to(torch.float64),
+                                ],
+                                dim=-1,
+                            )
+
+                            def _fit_beta_cv2(idx_fit: Tensor) -> Tensor:
+                                c_sub = cv_mat[idx_fit]
+                                c_c = c_sub - torch.mean(c_sub, dim=0, keepdim=True)
+                                e_c = ew64[idx_fit] - torch.mean(ew64[idx_fit])
+                                gram = c_c.T @ c_c
+                                tr = torch.trace(gram)
+                                reg = torch.clamp(0.15 * tr / float(max(1, len(idx_fit))), min=1e-3)
+                                return torch.linalg.solve(
+                                    gram + reg * torch.eye(2, device=device, dtype=torch.float64),
+                                    c_c.T @ e_c,
+                                )
+
+                            beta_a = _fit_beta_cv2(idx_b)
+                            beta_b = _fit_beta_cv2(idx_a)
+                            adj = ew64.clone()
+                            adj[idx_a] = ew64[idx_a] - cv_mat[idx_a] @ beta_a
+                            adj[idx_b] = ew64[idx_b] - cv_mat[idx_b] @ beta_b
+                        else:
+                            cv_vec = hit_union * weights.to(torch.float64) - mu_union
+                            ridge = 1e-3
+
+                            def _fit_beta_cv(idx_fit: Tensor) -> Tensor:
+                                c_c = cv_vec[idx_fit] - torch.mean(cv_vec[idx_fit])
+                                e_c = ew64[idx_fit] - torch.mean(ew64[idx_fit])
+                                return torch.sum(e_c * c_c) / (torch.sum(c_c * c_c) + ridge)
+
+                            beta_a = _fit_beta_cv(idx_b)
+                            beta_b = _fit_beta_cv(idx_a)
+                            adj = ew64.clone()
+                            adj[idx_a] = ew64[idx_a] - beta_a * cv_vec[idx_a]
+                            adj[idx_b] = ew64[idx_b] - beta_b * cv_vec[idx_b]
                     else:
                         cv_vec = (weights - 1.0).to(torch.float64)
                         ridge = 1e-4
 
-                    def _fit_beta_cv(idx_fit: Tensor) -> Tensor:
-                        c_c = cv_vec[idx_fit] - torch.mean(cv_vec[idx_fit])
-                        e_c = ew64[idx_fit] - torch.mean(ew64[idx_fit])
-                        return torch.sum(e_c * c_c) / (torch.sum(c_c * c_c) + ridge)
+                        def _fit_beta_cv(idx_fit: Tensor) -> Tensor:
+                            c_c = cv_vec[idx_fit] - torch.mean(cv_vec[idx_fit])
+                            e_c = ew64[idx_fit] - torch.mean(ew64[idx_fit])
+                            return torch.sum(e_c * c_c) / (torch.sum(c_c * c_c) + ridge)
 
-                    beta_a = _fit_beta_cv(idx_b)
-                    beta_b = _fit_beta_cv(idx_a)
-                    adj = ew64.clone()
-                    adj[idx_a] = ew64[idx_a] - beta_a * cv_vec[idx_a]
-                    adj[idx_b] = ew64[idx_b] - beta_b * cv_vec[idx_b]
+                        beta_a = _fit_beta_cv(idx_b)
+                        beta_b = _fit_beta_cv(idx_a)
+                        adj = ew64.clone()
+                        adj[idx_a] = ew64[idx_a] - beta_a * cv_vec[idx_a]
+                        adj[idx_b] = ew64[idx_b] - beta_b * cv_vec[idx_b]
                     raw_mean = torch.mean(adj)
                     truncation_triggered = bool((raw_mean < 0.0).item())
                     p_instab_est_untruncated = raw_mean.to(dtype)

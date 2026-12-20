@@ -1,4 +1,4 @@
-"""Comprehensive SOTA Benchmark: Levy-PIGNO v16 vs. 7 DSE & 6 Rare-Event Baselines across Kundur, IEEE-39 & IEEE-68."""
+"""Comprehensive SOTA Benchmark: Levy-PIGNO vs. 7 DSE & 6 Rare-Event Baselines across Kundur, IEEE-39 & IEEE-68."""
 
 from __future__ import annotations
 
@@ -30,7 +30,9 @@ from levy_pigno_dse import (
     compute_pebs_energy_barriers,
     compute_terminal_pmu_observables,
     compute_transient_energy,
+    dilate_posterior_samples,
     drop_transmission_line,
+    masked_pmu_spread_factor,
     electrical_power,
     simulate_sparse_pmu_windows,
     to_coi_coordinates,
@@ -122,17 +124,17 @@ def _evaluate_ens(
     hid_mpiw90 = _interval_width(d_est[..., hid_buses], 0.90)
     hid_mpiw99 = _interval_width(d_est[..., hid_buses], 0.99)
     out = {
-        "observed_angle_rmse_rad": round(obs_d_rmse, 4),
+        "observed_angle_rmse_rad": round(obs_d_rmse, 6),
         "observed_angle_rmse_deg": round(obs_d_rmse * 180.0 / math.pi, 2),
-        "hidden_angle_rmse_rad": round(hid_d_rmse, 4),
+        "hidden_angle_rmse_rad": round(hid_d_rmse, 6),
         "hidden_angle_rmse_deg": round(hid_d_rmse * 180.0 / math.pi, 2),
-        "hidden_speed_rmse": round(hid_w_rmse, 4),
-        "hidden_angle_crps": round(hid_crps, 4),
-        "hidden_angle_ql99": round(hid_ql99, 4),
-        "hidden_angle_cov90": round(hid_cov90, 4),
-        "hidden_angle_cov99": round(hid_cov99, 4),
-        "hidden_angle_mpiw90_rad": round(hid_mpiw90, 4),
-        "hidden_angle_mpiw99_rad": round(hid_mpiw99, 4),
+        "hidden_speed_rmse": round(hid_w_rmse, 6),
+        "hidden_angle_crps": round(hid_crps, 6),
+        "hidden_angle_ql99": round(hid_ql99, 6),
+        "hidden_angle_cov90": round(hid_cov90, 6),
+        "hidden_angle_cov99": round(hid_cov99, 6),
+        "hidden_angle_mpiw90_rad": round(hid_mpiw90, 6),
+        "hidden_angle_mpiw99_rad": round(hid_mpiw99, 6),
         "single_window_latency_ms": round(lat_ms, 2),
     }
     if not math.isnan(alpha_hat):
@@ -434,7 +436,7 @@ class ConditionalFlowMatchingDAE(nn.Module):
 
 
 # ============================================================================
-# Training & Evaluation Helpers for Levy-PIGNO v16 + Ablations
+# Training & Evaluation Helpers for Levy-PIGNO + Ablations
 # ============================================================================
 
 
@@ -569,7 +571,7 @@ def adapt_pigno_mismatch(
     opt = torch.optim.Adam(
         [{"params": other_params, "lr": lr}, {"params": levy_params, "lr": 1.8 * lr}]
     )
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=5e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=min(5e-4, 0.2 * lr))
     n_train = y_train.shape[0]
     init_loss, final_loss = 0.0, 0.0
     for st in range(steps):
@@ -604,7 +606,9 @@ def evaluate_pigno(
     hid_buses: Sequence[int],
     num_samples_S: int = 24,
     deterministic: bool = False,
+    spread_scale: float = 1.0,
 ) -> Dict[str, float]:
+    """Score posterior samples; ``spread_scale`` is the label-free masked-PMU conformal dilation (1.0 = off)."""
     model.eval()
     with torch.no_grad():
         anc_all = model.encoder.precompute_anchor(sim_data["y_pmu"], sim_data["obs_mask"], grid)
@@ -655,7 +659,8 @@ def evaluate_pigno(
                 sim_data["y_pmu"], sim_data["obs_mask"], grid,
                 num_samples_S=num_samples_S, precomputed_anchor=anc_all, compute_fut=False,
             )
-            d_est, w_est = out["delta_est"], out["omega_est"]
+            d_est, w_est = dilate_posterior_samples(out["delta_est"], out["omega_est"], spread_scale, grid.M)
+            d_raw, w_raw = out["delta_est"], out["omega_est"]
             a_hat, g_hat = out["alpha_hat"], out["gamma_hat"]
 
     res = _evaluate_ens(
@@ -665,6 +670,12 @@ def evaluate_pigno(
     if not deterministic:
         res["single_window_latency_s24_ms"] = round(lat_s24_ms, 2)
         res["num_samples_S_eval"] = int(num_samples_S)
+        res["masked_pmu_spread_scale"] = round(float(spread_scale), 4)
+        if spread_scale != 1.0:
+            res["uncalibrated"] = _evaluate_ens(
+                d_raw, w_raw, sim_data["x_est_true"][..., 0], sim_data["x_est_true"][..., 1],
+                obs_buses, hid_buses, lat_ms, coi_M=grid.M,
+            )
     return res
 
 
@@ -953,14 +964,14 @@ def benchmark_rare_event_grid(
             summary["methods"][name] = {
                 "mean_p_est": round(mean_est, 6),
                 "p_est_std": round(p_std, 6),
-                "rel_rmse": round(rel_rmse, 4),
-                "rel_rmse_untruncated": round(rel_rmse_untrunc, 4),
+                "rel_rmse": round(rel_rmse, 6),
+                "rel_rmse_untruncated": round(rel_rmse_untrunc, 6),
                 "truncation_rate": round(sum(trunc_flags) / n_trials, 4),
-                "log10_rel_error": round(log_rel_err, 4),
-                "mean_abs_log10_ratio_per_trial": round(sum(log_errs) / n_trials, 4),
+                "log10_rel_error": round(log_rel_err, 6),
+                "mean_abs_log10_ratio_per_trial": round(sum(log_errs) / n_trials, 6),
                 "ess_over_128": (round(sum(ess_list) / n_trials, 2) if not any(math.isnan(e) for e in ess_list) else None),
                 "max_weight": round(max(wmax_list), 3),
-                "tau_w1_error_s": round(sum(w1_list) / len(w1_list), 4) if len(w1_list) > 0 else None,
+                "tau_w1_error_s": round(sum(w1_list) / len(w1_list), 6) if len(w1_list) > 0 else None,
                 "tau_w1_trials_used": len(w1_list),
                 "latency_ms": round(sum(lats) / n_trials, 2),
             }
@@ -994,7 +1005,7 @@ def main() -> None:
         packet_drop_prob=0.10, bad_data_prob=0.05, bad_data_scale=8.0, meas_noise_std=0.008, seed=101,
     )
 
-    # 1. Levy-PIGNO v16 (Ours)
+    # 1. Levy-PIGNO (Ours)
     print("[Benchmark] Stage 1/3: Kundur 11-bus DSE (7 methods)...", flush=True)
     torch.manual_seed(42)
     model_v16 = LevyPIGNO(
@@ -1004,14 +1015,14 @@ def main() -> None:
         mixture_nu=1.5, mixture_pi=0.85, dt_pmu=0.02, use_anchor=True,
         parity_tail_isometry=True, tail_isometry_radius=3.0,
         est_odd_translation_only=True, init_odd_translation_only=True,
-        laplace_active_p_weight=0.50, laplace_reactive_q_weight=0.0, laplace_cov_p_weight=0.045,
+        laplace_active_p_weight=0.50, laplace_reactive_q_weight=0.15, laplace_cov_p_weight=0.045,
         init_sigma_scale=1.00, laplace_pass2_sigma_y=0.0135,
         laplace_mismatch_infl_weight=1.0, laplace_residual_noise_floor=0.0135,
         laplace_spectral_pass2=True, laplace_pass2_cal_sigma_0=0.35, laplace_pass2_cal_fisher_ref=4.0,
         laplace_zs_harmonic_weight=2.50, laplace_equipartition_prior=True, laplace_homotopy_thresh=0.35,
         laplace_self_cal_shift_deadzone=0.22, laplace_self_cal_shift_scale=0.035,
         laplace_self_cal_dirichlet_weight=0.025, laplace_self_cal_reg_weight=0.005, laplace_self_cal_iters=8,
-        laplace_bdry_inertia_cap=13.5, init_excess_slope=7.4,
+        laplace_bdry_inertia_cap=13.5, init_excess_slope=22.0,
     )
     crit_v16 = LabelFreeVariationalSwingLoss(
         obs_nu=3.0, obs_scale=0.026, num_freqs_U=24, max_freq=180.0,
@@ -1020,10 +1031,10 @@ def main() -> None:
     )
     init_l, final_l = train_pigno(
         model_v16, crit_v16, sim_train4["y_pmu"], sim_train4["obs_mask"], grid4,
-        steps=26, batch_size=10, lr=3.2e-3, num_samples_S=4, obs_scale_target=0.026,
+        steps=40, batch_size=10, lr=3.2e-3, num_samples_S=4, obs_scale_target=0.026,
     )
     res_v16 = evaluate_pigno(model_v16, sim_test4, grid4, obs_buses4, hid_buses4, num_samples_S=256)
-    print(f"[Benchmark] Kundur v16 done ({time.perf_counter()-t_start:.1f}s): hid_rmse={res_v16['hidden_angle_rmse_rad']}, crps={res_v16['hidden_angle_crps']}, speed_rmse={res_v16['hidden_speed_rmse']}", flush=True)
+    print(f"[Benchmark] Kundur Levy-PIGNO done ({time.perf_counter()-t_start:.1f}s): hid_rmse={res_v16['hidden_angle_rmse_rad']}, crps={res_v16['hidden_angle_crps']}, speed_rmse={res_v16['hidden_speed_rmse']}", flush=True)
 
     grid4_n1 = drop_transmission_line(grid4, 6, 7, fraction=0.5)
     sim_n1 = simulate_sparse_pmu_windows(
@@ -1046,14 +1057,14 @@ def main() -> None:
         mixture_nu=1.5, mixture_pi=0.85, dt_pmu=0.02, use_anchor=True,
         parity_tail_isometry=True, tail_isometry_radius=3.0,
         est_odd_translation_only=True, init_odd_translation_only=True,
-        laplace_active_p_weight=0.50, laplace_reactive_q_weight=0.0, laplace_cov_p_weight=0.045,
+        laplace_active_p_weight=0.50, laplace_reactive_q_weight=0.15, laplace_cov_p_weight=0.045,
         init_sigma_scale=1.00, laplace_pass2_sigma_y=0.0135,
         laplace_mismatch_infl_weight=1.0, laplace_residual_noise_floor=0.0135,
         laplace_spectral_pass2=True, laplace_pass2_cal_sigma_0=0.35, laplace_pass2_cal_fisher_ref=4.0,
         laplace_zs_harmonic_weight=2.50, laplace_equipartition_prior=True, laplace_homotopy_thresh=0.35,
         laplace_self_cal_shift_deadzone=0.22, laplace_self_cal_shift_scale=0.035,
         laplace_self_cal_dirichlet_weight=0.025, laplace_self_cal_reg_weight=0.005, laplace_self_cal_iters=8,
-        laplace_bdry_inertia_cap=13.5, init_excess_slope=7.4,
+        laplace_bdry_inertia_cap=13.5, init_excess_slope=22.0,
     )
     crit_det = LabelFreeVariationalSwingLoss(
         obs_nu=3.0, obs_scale=0.026, lambda_obs=1.0, lambda_lk_batch=0.0,
@@ -1061,7 +1072,7 @@ def main() -> None:
     )
     train_pigno(
         model_det, crit_det, sim_train4["y_pmu"], sim_train4["obs_mask"], grid4,
-        steps=26, batch_size=10, lr=3.2e-3, num_samples_S=1, obs_scale_target=0.026, deterministic=True,
+        steps=40, batch_size=10, lr=3.2e-3, num_samples_S=1, obs_scale_target=0.026, deterministic=True,
     )
     res_det = evaluate_pigno(model_det, sim_test4, grid4, obs_buses4, hid_buses4, num_samples_S=1, deterministic=True)
 
@@ -1074,14 +1085,14 @@ def main() -> None:
         mixture_nu=1.5, mixture_pi=0.0, dt_pmu=0.02, use_anchor=True,
         parity_tail_isometry=True, tail_isometry_radius=3.0,
         est_odd_translation_only=True, init_odd_translation_only=True,
-        laplace_active_p_weight=0.50, laplace_reactive_q_weight=0.0, laplace_cov_p_weight=0.045,
+        laplace_active_p_weight=0.50, laplace_reactive_q_weight=0.15, laplace_cov_p_weight=0.045,
         init_sigma_scale=1.00, laplace_pass2_sigma_y=0.0135,
         laplace_mismatch_infl_weight=1.0, laplace_residual_noise_floor=0.0135,
         laplace_spectral_pass2=True, laplace_pass2_cal_sigma_0=0.35, laplace_pass2_cal_fisher_ref=4.0,
         laplace_zs_harmonic_weight=2.50, laplace_equipartition_prior=True, laplace_homotopy_thresh=0.35,
         laplace_self_cal_shift_deadzone=0.22, laplace_self_cal_shift_scale=0.035,
         laplace_self_cal_dirichlet_weight=0.025, laplace_self_cal_reg_weight=0.005, laplace_self_cal_iters=8,
-        laplace_bdry_inertia_cap=13.5, init_excess_slope=7.4,
+        laplace_bdry_inertia_cap=13.5, init_excess_slope=22.0,
     )
     crit_gauss = LabelFreeVariationalSwingLoss(
         obs_nu=3.0, obs_scale=0.026, num_freqs_U=24, max_freq=180.0,
@@ -1090,7 +1101,7 @@ def main() -> None:
     )
     train_pigno(
         model_gauss, crit_gauss, sim_train4["y_pmu"], sim_train4["obs_mask"], grid4,
-        steps=26, batch_size=10, lr=3.2e-3, num_samples_S=4, obs_scale_target=0.026, gaussian_base=False,
+        steps=40, batch_size=10, lr=3.2e-3, num_samples_S=4, obs_scale_target=0.026, gaussian_base=False,
     )
     res_gauss = evaluate_pigno(model_gauss, sim_test4, grid4, obs_buses4, hid_buses4, num_samples_S=256)
 
@@ -1167,7 +1178,9 @@ def main() -> None:
     )
 
     model_v16_39 = copy.deepcopy(model_v16)
-    res_39_zs = evaluate_pigno(model_v16_39, sim_test39, grid39_mis, obs_gen39, hid_gen39, num_samples_S=256)
+    pmu_gen_buses39 = tuple(int(grid39.gen_buses[i].item()) for i in obs_gen39)
+    c39_zs = masked_pmu_spread_factor(model_v16_39, sim_train39["y_pmu"], sim_train39["obs_mask"], grid39_mis, pmu_gen_buses39)
+    res_39_zs = evaluate_pigno(model_v16_39, sim_test39, grid39_mis, obs_gen39, hid_gen39, num_samples_S=256, spread_scale=c39_zs)
 
     # Zero-label 2-stage IBR-Deinjected Fast-Decoupled Total-Dirichlet Harmonic-Extension + Dynamic Kirchhoff calibration
     grid39_cal = calibrate_kirchhoff_grid_label_free(
@@ -1184,7 +1197,8 @@ def main() -> None:
         model_v16_39, crit_39, sim_train39["y_pmu"], sim_train39["obs_mask"], grid39_cal,
         steps=12, batch_size=8, lr=4e-4, num_samples_S=6, obs_scale_target=0.030,
     )
-    res_39_ft = evaluate_pigno(model_v16_39, sim_test39, grid39_cal, obs_gen39, hid_gen39, num_samples_S=256)
+    c39_ft = masked_pmu_spread_factor(model_v16_39, sim_train39["y_pmu"], sim_train39["obs_mask"], grid39_cal, pmu_gen_buses39)
+    res_39_ft = evaluate_pigno(model_v16_39, sim_test39, grid39_cal, obs_gen39, hid_gen39, num_samples_S=256, spread_scale=c39_ft)
     print(f"[Benchmark] IEEE-39 adapted done ({time.perf_counter()-t_start:.1f}s): zs_hid={res_39_zs['hidden_angle_rmse_rad']} -> ft_hid={res_39_ft['hidden_angle_rmse_rad']}, crps={res_39_ft['hidden_angle_crps']}, speed={res_39_ft['hidden_speed_rmse']}, cov90={res_39_ft['hidden_angle_cov90']}", flush=True)
     with torch.no_grad():
         _, h_sum_39, _ = model_v16_39.encoder(sim_test39["y_pmu"], sim_test39["obs_mask"], grid39_cal)

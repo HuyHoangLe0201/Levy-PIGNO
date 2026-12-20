@@ -381,7 +381,7 @@ class BipartiteDAEGATEncoder(nn.Module):
         laplace_sigma_high: float = 1.60,
         laplace_fisher_ref: float = 300.0,
         laplace_active_p_weight: float = 0.50,
-        laplace_reactive_q_weight: float = 0.0,
+        laplace_reactive_q_weight: float = 0.15,
         laplace_cov_p_weight: float = 0.045,
         parity_boundary_weight: float = 0.25,
         laplace_pass2_sigma_y: Optional[float] = 0.0135,
@@ -399,7 +399,8 @@ class BipartiteDAEGATEncoder(nn.Module):
         laplace_self_cal_reg_weight: float = 0.005,
         laplace_self_cal_iters: int = 8,
         laplace_bdry_inertia_cap: Optional[float] = 13.5,
-        laplace_cov_use_pass2_infl: bool = False,
+        laplace_cov_use_pass2_infl: bool = True,
+        laplace_cal_harmonic_floor: float = 0.60,
     ) -> None:
         super().__init__()
         self.hidden_dim = hidden_dim
@@ -430,6 +431,7 @@ class BipartiteDAEGATEncoder(nn.Module):
         self.laplace_self_cal_iters = laplace_self_cal_iters
         self.laplace_bdry_inertia_cap = laplace_bdry_inertia_cap
         self.laplace_cov_use_pass2_infl = laplace_cov_use_pass2_infl
+        self.laplace_cal_harmonic_floor = laplace_cal_harmonic_floor
         self.parity_gate = KinematicKirchhoffParityGate(
             cauchy_scale=cauchy_scale, boundary_weight=parity_boundary_weight
         )
@@ -518,7 +520,9 @@ class BipartiteDAEGATEncoder(nn.Module):
                 self_cal_reg_weight=self.laplace_self_cal_reg_weight,
                 self_cal_iters=self.laplace_self_cal_iters,
                 bdry_inertia_cap=self.laplace_bdry_inertia_cap,
-                cov_use_pass2_infl=getattr(self, "laplace_cov_use_pass2_infl", False),
+                cov_use_pass2_infl=getattr(self, "laplace_cov_use_pass2_infl", True),
+                cal_harmonic_floor=getattr(self, "laplace_cal_harmonic_floor", 0.60),
+                gn_refine_iters=getattr(self, "laplace_gn_refine_iters", 8),
             )
         else:
             delta_anc, omega_anc, du_anc = compute_dae_swing_anchor(
@@ -552,15 +556,15 @@ class BipartiteDAEGATEncoder(nn.Module):
         if grid.delta_eq is not None and grid.Z_aug_re is not None:
             y_eq, _ = compute_terminal_pmu_observables(grid.delta_eq.unsqueeze(0), grid)
             y_eq_b = y_eq.view(1, 1, n_b, -1)
-            y_dev = 10.0 * (y_clean - y_eq_b) * obs_mask
-            y_imp_dev = 10.0 * (y_imp - y_eq_b)
+            y_dev = torch.arcsinh(10.0 * (y_clean - y_eq_b) * obs_mask)
+            y_imp_dev = torch.arcsinh(10.0 * (y_imp - y_eq_b))
         else:
-            y_dev = 10.0 * y_clean * obs_mask
-            y_imp_dev = 10.0 * y_imp
+            y_dev = torch.arcsinh(10.0 * y_clean * obs_mask)
+            y_imp_dev = torch.arcsinh(10.0 * y_imp)
 
         gen_idx = grid.gen_buses if grid.gen_buses is not None else torch.arange(grid.num_generators, device=y_pmu.device)
         delta_eq = grid.delta_eq if grid.delta_eq is not None else torch.zeros(grid.num_generators, device=y_pmu.device, dtype=y_pmu.dtype)
-        sig_exp = 10.0 * sigma_anc_0.unsqueeze(1).expand(bsz, t_len, -1)
+        sig_exp = torch.arcsinh(10.0 * sigma_anc_0.unsqueeze(1).expand(bsz, t_len, -1))
         anc_gen = torch.stack([delta_anc - delta_eq.view(1, 1, -1), omega_anc, sig_exp], dim=-1)  # [B, T, Ng, 3]
         anc_bus = y_pmu.new_zeros(bsz, t_len, n_b, 3)
         anc_bus.scatter_add_(2, gen_idx.view(1, 1, -1, 1).expand(bsz, t_len, -1, 3), anc_gen)
@@ -1200,7 +1204,7 @@ class LevyPIGNO(nn.Module):
         laplace_fisher_ref: float = 300.0,
         init_odd_translation_only: bool = True,
         laplace_active_p_weight: float = 0.50,
-        laplace_reactive_q_weight: float = 0.0,
+        laplace_reactive_q_weight: float = 0.15,
         laplace_cov_p_weight: float = 0.045,
         parity_boundary_weight: float = 0.25,
         init_sigma_scale: float = 1.00,
@@ -1219,7 +1223,10 @@ class LevyPIGNO(nn.Module):
         laplace_self_cal_reg_weight: float = 0.005,
         laplace_self_cal_iters: int = 8,
         laplace_bdry_inertia_cap: Optional[float] = 13.5,
-        init_excess_slope: float = 7.4,
+        init_excess_slope: float = 22.0,
+        init_scale_bound: float = 1.6,
+        laplace_cov_use_pass2_infl: bool = True,
+        laplace_cal_harmonic_floor: float = 0.60,
     ) -> None:
         super().__init__()
         self.n_g = grid.num_generators
@@ -1270,6 +1277,8 @@ class LevyPIGNO(nn.Module):
             laplace_self_cal_reg_weight=laplace_self_cal_reg_weight,
             laplace_self_cal_iters=laplace_self_cal_iters,
             laplace_bdry_inertia_cap=laplace_bdry_inertia_cap,
+            laplace_cov_use_pass2_infl=laplace_cov_use_pass2_infl,
+            laplace_cal_harmonic_floor=laplace_cal_harmonic_floor,
         )
         self.levy_head = BlindFractionalLevyHead(hidden_dim=encoder_hidden_dim)
         self.mismatch_head = BlindMismatchHead(hidden_dim=encoder_hidden_dim)
@@ -1282,7 +1291,7 @@ class LevyPIGNO(nn.Module):
                     num_steps_K=1,
                     cond_dim=encoder_hidden_dim,
                     hidden_dim=coupling_hidden_dim,
-                    scale_bound=coupling_scale_bound,
+                    scale_bound=init_scale_bound,
                     flip=(i % 2 == 1),
                     parity_tail_isometry=parity_tail_isometry,
                     tail_isometry_radius=tail_isometry_radius,
@@ -1348,8 +1357,9 @@ class LevyPIGNO(nn.Module):
         )
         nn.init.zeros_(self.correction_net[-1].weight)
         nn.init.zeros_(self.correction_net[-1].bias)
-        # Learnable global physical innovation scale (dimension-free & permutation-equivariant)
-        init_log_scale = -4.2 - 0.5 * math.log(max(float(grid.omega_0), 1.0))
+        # Match initial physical dispersion across Gaussian (pi=0) and Student-t mixture (pi>0)
+        base_q90_ratio = 1.0 + 0.45 * float(mixture_pi)
+        init_log_scale = -4.2 - 0.5 * math.log(max(float(grid.omega_0), 1.0)) - math.log(base_q90_ratio)
         self.log_innov_scale = nn.Parameter(torch.tensor(init_log_scale))
 
     @staticmethod
@@ -1400,7 +1410,7 @@ class LevyPIGNO(nn.Module):
                 1.0 + self.init_excess_slope * torch.clamp(sigma_anchor_0 - 0.035, min=0.0)
             )
             s_pre_d = torch.log(
-                torch.clamp(self.init_sigma_scale * eff_sig_d, min=0.0035, max=0.38)
+                torch.clamp(self.init_sigma_scale * eff_sig_d, min=0.0035, max=1.20)
             ).unsqueeze(1).unsqueeze(-1)
             inv_sqrt_m = torch.sqrt(13.0 / torch.clamp(grid.M, min=1.0)).unsqueeze(0)
             inv_sqrt_w0 = 1.0 / math.sqrt(max(float(grid.omega_0), 1e-6))

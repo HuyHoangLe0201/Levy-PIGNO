@@ -191,7 +191,11 @@ class BatchMarginalLevyKhintchineLoss(nn.Module):
         a2_th15 = (2.25 - (1.5 ** a)) * dt * levy_term
         a2_th20 = (4.0 - (2.0 ** a)) * dt * levy_term
         psi1_th = dt * (0.5 * (sig ** 2) * (u_phys ** 2) + levy_term)
-        emp_ratio = torch.mean(a2_20, dim=0) / torch.clamp(torch.mean(a2_15, dim=0), min=1e-5)
+        emp_ratio = torch.clamp(
+            torch.mean(a2_20, dim=0) / torch.clamp(torch.mean(a2_15, dim=0), min=1e-5),
+            min=2.66,
+            max=3.04,
+        )
         th_ratio = ((4.0 - (2.0 ** a)) / torch.clamp(2.25 - (1.5 ** a), min=1e-5)).squeeze(0)
         q_th = (
             self.pivot_attenuation

@@ -1,4 +1,4 @@
-"""Levy-PIGNO v16: Kinetic-Capped IBR-Deinjected Laplace, Cached Graph Kernels & Rank-{1,2} Coherent BJP-IS."""
+"""Levy-PIGNO: Structure-Preserving Graph Neural Operators for Dynamic State Estimation and Rare-Event Stability Assessment."""
 
 from .graph_transport_operator import (
     AlphaStudentTMixtureBase,
@@ -45,7 +45,11 @@ from .variational_levy_loss import (
     TailMatchedStableLogPrior,
 )
 
+from .spread_calibration import dilate_posterior_samples, masked_pmu_spread_factor
+
 __all__ = [
+    "masked_pmu_spread_factor",
+    "dilate_posterior_samples",
     "PowerGridParameters",
     "build_kundur_4machine_grid",
     "build_ieee39_10machine_grid",
@@ -87,4 +91,4 @@ __all__ = [
     "TEFGuidedHeavyTailedIS",
 ]
 
-__version__ = "0.16.0"
+__version__ = "1.0.0"

@@ -12,7 +12,7 @@ from typing import Dict, Optional, Sequence
 
 import torch
 
-_ROOT = Path(__file__).resolve().parents[2]
+_ROOT = Path(__file__).resolve().parents[1]
 _SRC_DIR = _ROOT / "src"
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
@@ -140,15 +140,17 @@ def _eval_rare_ablation(
 
         out_variants = {}
         for name, sampler in configs.items():
-            ests, ests_untrunc, trunc_flags, ess_l, w1_l, log_errs = [], [], [], [], [], []
+            ests, ests_untrunc, ests_nocv, trunc_flags, ess_l, w1_l, log_errs = [], [], [], [], [], [], []
             for tr in range(n_trials):
                 res = sampler.estimate_rare_event(model, grid, x_last, h_sum, num_is_samples=128, seed=100 + tr)
                 p_m = float(res["p_instab_est"].item())
                 p_untrunc = float(res.get("p_instab_est_untruncated", res["p_instab_est"]).item())
+                p_nocv = float(res.get("p_instab_est_nocv", res["p_instab_est"]).item())
                 trunc_f = bool(res.get("truncation_triggered", False))
                 ests.append(p_m)
-                log_errs.append(abs(math.log10(max(p_m, 1e-7)) - math.log10(max(p_true, 1e-7))))
                 ests_untrunc.append(p_untrunc)
+                ests_nocv.append(p_nocv)
+                log_errs.append(abs(math.log10(max(p_m, 1e-7)) - math.log10(max(p_true, 1e-7))))
                 trunc_flags.append(1.0 if trunc_f else 0.0)
                 ess_l.append(float(res["ess"].item()))
                 _, ev_m, _ = sampler._evaluate_boundary_crossing(res["delta_fut_samples"], res["omega_fut_samples"], grid)
@@ -163,15 +165,28 @@ def _eval_rare_ablation(
             out_variants[name] = {
                 "mean_p_est": round(mean_est, 6),
                 "p_est_std": round(p_std, 6),
-                "rel_rmse": round(rel_rmse, 4),
-                "rel_rmse_untruncated": round(rel_rmse_untrunc, 4),
+                "rel_rmse": round(rel_rmse, 6),
+                "rel_rmse_untruncated": round(rel_rmse_untrunc, 6),
                 "truncation_rate": round(sum(trunc_flags) / n_trials, 4),
-                "log10_rel_error": round(log10_err, 4),
-                "mean_abs_log10_ratio_per_trial": round(sum(log_errs) / n_trials, 4),
+                "log10_rel_error": round(log10_err, 6),
+                "mean_abs_log10_ratio_per_trial": round(sum(log_errs) / n_trials, 6),
                 "ess_over_128": round(sum(ess_l) / n_trials, 2),
-                "tau_w1_error_s": round(sum(w1_l) / len(w1_l), 4) if len(w1_l) > 0 else None,
+                "tau_w1_error_s": round(sum(w1_l) / len(w1_l), 6) if len(w1_l) > 0 else None,
                 "tau_w1_trials_used": len(w1_l),
             }
+            if name == "bjp_coherent_rank12_cv_v16":
+                mean_nc = sum(ests_nocv) / n_trials
+                rrmse_nc = math.sqrt(sum((e - p_true) ** 2 for e in ests_nocv) / n_trials) / max(p_true, 1e-8)
+                log_nc = abs(math.log10(max(mean_nc, 1e-7)) - math.log10(max(p_true, 1e-7)))
+                out_variants["bjp_no_cv_2x64"] = {
+                    "mean_p_est": round(mean_nc, 6),
+                    "p_est_std": round(math.sqrt(sum((e - mean_nc) ** 2 for e in ests_nocv) / n_trials), 6),
+                    "rel_rmse": round(rrmse_nc, 6),
+                    "rel_rmse_untruncated": round(rrmse_nc, 6),
+                    "truncation_rate": 0.0,
+                    "log10_rel_error": round(log_nc, 6),
+                    "ess_over_128": round(sum(ess_l) / n_trials, 2),
+                }
     finally:
         with torch.no_grad():
             model.log_innov_scale.copy_(torch.tensor(orig_scale, device=model.log_innov_scale.device, dtype=model.log_innov_scale.dtype))
@@ -322,14 +337,14 @@ def _eval_rare_regime_1e3(
             methods_out[name] = {
                 "mean_p_est": round(mean_est, 6),
                 "p_est_std": round(p_std, 6),
-                "rel_rmse": round(rel_rmse, 4),
-                "rel_rmse_untruncated": round(rel_rmse_untrunc, 4),
+                "rel_rmse": round(rel_rmse, 6),
+                "rel_rmse_untruncated": round(rel_rmse_untrunc, 6),
                 "truncation_rate": round(sum(trunc_flags) / n_trials, 4),
-                "log10_rel_error": round(log_rel_err, 4),
-                "mean_abs_log10_ratio_per_trial": round(sum(log_errs) / n_trials, 4),
+                "log10_rel_error": round(log_rel_err, 6),
+                "mean_abs_log10_ratio_per_trial": round(sum(log_errs) / n_trials, 6),
                 "ess_over_128": (round(sum(ess_list) / n_trials, 2) if not any(math.isnan(e) for e in ess_list) else None),
                 "max_weight": round(max(wmax_list), 3),
-                "tau_w1_error_s": round(sum(w1_list) / len(w1_list), 4) if len(w1_list) > 0 else None,
+                "tau_w1_error_s": round(sum(w1_list) / len(w1_list), 6) if len(w1_list) > 0 else None,
                 "tau_w1_trials_used": len(w1_list),
                 "latency_ms": round(sum(lats) / n_trials, 2),
             }
@@ -651,14 +666,14 @@ def main() -> None:
         mixture_nu=1.5, mixture_pi=0.85, dt_pmu=0.02, use_anchor=True,
         parity_tail_isometry=True, tail_isometry_radius=3.0,
         est_odd_translation_only=True, init_odd_translation_only=True,
-        laplace_active_p_weight=0.50, laplace_reactive_q_weight=0.0, laplace_cov_p_weight=0.045,
+        laplace_active_p_weight=0.50, laplace_reactive_q_weight=0.15, laplace_cov_p_weight=0.045,
         init_sigma_scale=1.00, laplace_pass2_sigma_y=0.0135,
         laplace_mismatch_infl_weight=1.0, laplace_residual_noise_floor=0.0135,
         laplace_spectral_pass2=True, laplace_pass2_cal_sigma_0=0.35, laplace_pass2_cal_fisher_ref=4.0,
         laplace_zs_harmonic_weight=2.50, laplace_equipartition_prior=True, laplace_homotopy_thresh=0.35,
         laplace_self_cal_shift_deadzone=0.22, laplace_self_cal_shift_scale=0.035,
         laplace_self_cal_dirichlet_weight=0.025, laplace_self_cal_reg_weight=0.005, laplace_self_cal_iters=8,
-        laplace_bdry_inertia_cap=13.5, init_excess_slope=7.4,
+        laplace_bdry_inertia_cap=13.5, init_excess_slope=22.0,
     )
     crit4 = LabelFreeVariationalSwingLoss(
         obs_nu=3.0, obs_scale=0.026, num_freqs_U=24, max_freq=180.0,
@@ -667,7 +682,7 @@ def main() -> None:
     )
     init_l, final_l = train_pigno(
         model_base, crit4, sim_train4["y_pmu"], sim_train4["obs_mask"], grid4,
-        steps=26, batch_size=10, lr=3.2e-3, num_samples_S=4, obs_scale_target=0.026,
+        steps=40, batch_size=10, lr=3.2e-3, num_samples_S=4, obs_scale_target=0.026,
     )
 
     # M4 ablation: pure L_ECF without quantile-matching pivot loss (enable_pivot_loss=False)
@@ -679,14 +694,14 @@ def main() -> None:
         mixture_nu=1.5, mixture_pi=0.85, dt_pmu=0.02, use_anchor=True,
         parity_tail_isometry=True, tail_isometry_radius=3.0,
         est_odd_translation_only=True, init_odd_translation_only=True,
-        laplace_active_p_weight=0.50, laplace_reactive_q_weight=0.0, laplace_cov_p_weight=0.045,
+        laplace_active_p_weight=0.50, laplace_reactive_q_weight=0.15, laplace_cov_p_weight=0.045,
         init_sigma_scale=1.00, laplace_pass2_sigma_y=0.0135,
         laplace_mismatch_infl_weight=1.0, laplace_residual_noise_floor=0.0135,
         laplace_spectral_pass2=True, laplace_pass2_cal_sigma_0=0.35, laplace_pass2_cal_fisher_ref=4.0,
         laplace_zs_harmonic_weight=2.50, laplace_equipartition_prior=True, laplace_homotopy_thresh=0.35,
         laplace_self_cal_shift_deadzone=0.22, laplace_self_cal_shift_scale=0.035,
         laplace_self_cal_dirichlet_weight=0.025, laplace_self_cal_reg_weight=0.005, laplace_self_cal_iters=8,
-        laplace_bdry_inertia_cap=13.5, init_excess_slope=7.4,
+        laplace_bdry_inertia_cap=13.5, init_excess_slope=22.0,
     )
     crit4_nopiv = LabelFreeVariationalSwingLoss(
         obs_nu=3.0, obs_scale=0.026, num_freqs_U=24, max_freq=180.0,
@@ -695,7 +710,7 @@ def main() -> None:
     )
     train_pigno(
         model_nopiv, crit4_nopiv, sim_train4["y_pmu"], sim_train4["obs_mask"], grid4,
-        steps=26, batch_size=10, lr=3.2e-3, num_samples_S=4, obs_scale_target=0.026,
+        steps=40, batch_size=10, lr=3.2e-3, num_samples_S=4, obs_scale_target=0.026,
     )
 
     # IEEE-39 mismatch protocol
@@ -751,7 +766,7 @@ def main() -> None:
         ("zs_no_self_cal", 10.0, None, 9.0),
         ("zs_self_cal_uncapped", 0.22, None, 9.0),
         ("zs_self_cal_capped_s90", 0.22, 13.5, 9.0),
-        ("zs_full_v16", 0.22, 13.5, 7.4),
+        ("zs_full_v16", 0.22, 13.5, 22.0),
     ):
         m_z = copy.deepcopy(model_base)
         m_z.encoder.laplace_self_cal_shift_deadzone = dz
@@ -771,7 +786,7 @@ def main() -> None:
         ("ad_no_deinj_uncapped_s90", grid39_cal_nodeinj, None, 9.0),
         ("ad_deinj_uncapped_s90", grid39_cal_deinj, None, 9.0),
         ("ad_deinj_capped_s90", grid39_cal_deinj, 13.5, 9.0),
-        ("ad_full_v16", grid39_cal_deinj, 13.5, 7.4),
+        ("ad_full_v16", grid39_cal_deinj, 13.5, 22.0),
     ):
         m_a = copy.deepcopy(model_base)
         m_a.encoder.laplace_bdry_inertia_cap = bcap

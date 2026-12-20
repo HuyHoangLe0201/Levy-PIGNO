@@ -328,6 +328,16 @@ def _compute_terminal_pmu_jacobian_f64(delta_coi_64: Tensor, grid: PowerGridPara
     return torch.stack([dv_re, dv_im, dp, dq], dim=-1).reshape(*lead_shape, n_g, 4 * n_b)
 
 
+# Boundary-velocity row weight of the swing difference prior (first/last interval)
+_BDRY_VEL_WEIGHT: float = 0.05
+# Legacy behaviour shrank gated PMU values toward a lagged one-sided kernel mean, which biases fast-moving
+# but valid measurements next to dropped packets; one-sided samples are now kept and only down-weighted.
+_PARITY_SHRINK: bool = False
+_GN_NL_WCAL: bool = True
+_GN_DAMPING: float = 1.0
+_GN_STEP_CLAMP: float = 1.0
+_GN_CONV_TOL: float = 1e-4
+
 _LAPLACE_CACHE: List[Tuple[Tuple[int, int, int, float, float, float, str, str], Tuple[Optional[Tensor], ...], Tuple[Tensor, ...]]] = []
 
 
@@ -382,11 +392,11 @@ def _compute_laplace_static_operators_uncached(
                 blk[:, (k + 1) * n_g : (k + 2) * n_g] = diag_m + diag_d
                 row_chunks.append(blk)
             b0 = torch.zeros(n_g, t_len * n_g, device=device, dtype=torch.float64)
-            b0[:, 0:n_g] = -0.05 * diag_m_bdry
-            b0[:, n_g : 2 * n_g] = 0.05 * diag_m_bdry
+            b0[:, 0:n_g] = -_BDRY_VEL_WEIGHT * diag_m_bdry
+            b0[:, n_g : 2 * n_g] = _BDRY_VEL_WEIGHT * diag_m_bdry
             b1 = torch.zeros(n_g, t_len * n_g, device=device, dtype=torch.float64)
-            b1[:, (t_len - 2) * n_g : (t_len - 1) * n_g] = -0.05 * diag_m_bdry
-            b1[:, (t_len - 1) * n_g : t_len * n_g] = 0.05 * diag_m_bdry
+            b1[:, (t_len - 2) * n_g : (t_len - 1) * n_g] = -_BDRY_VEL_WEIGHT * diag_m_bdry
+            b1[:, (t_len - 1) * n_g : t_len * n_g] = _BDRY_VEL_WEIGHT * diag_m_bdry
             row_chunks.extend([b0, b1])
             l_swing = torch.cat(row_chunks, dim=0)
         else:
@@ -396,11 +406,11 @@ def _compute_laplace_static_operators_uncached(
                 l_swing[r0:r1, k * n_g : (k + 1) * n_g] = -2.0 * diag_m + dt * k_e64
                 l_swing[r0:r1, (k + 1) * n_g : (k + 2) * n_g] = diag_m + diag_d
             r_b0 = n_int * n_g
-            l_swing[r_b0 : r_b0 + n_g, 0:n_g] = -0.05 * diag_m_bdry
-            l_swing[r_b0 : r_b0 + n_g, n_g : 2 * n_g] = 0.05 * diag_m_bdry
+            l_swing[r_b0 : r_b0 + n_g, 0:n_g] = -_BDRY_VEL_WEIGHT * diag_m_bdry
+            l_swing[r_b0 : r_b0 + n_g, n_g : 2 * n_g] = _BDRY_VEL_WEIGHT * diag_m_bdry
             r_b1 = (n_int + 1) * n_g
-            l_swing[r_b1 : r_b1 + n_g, (t_len - 2) * n_g : (t_len - 1) * n_g] = -0.05 * diag_m_bdry
-            l_swing[r_b1 : r_b1 + n_g, (t_len - 1) * n_g : t_len * n_g] = 0.05 * diag_m_bdry
+            l_swing[r_b1 : r_b1 + n_g, (t_len - 2) * n_g : (t_len - 1) * n_g] = -_BDRY_VEL_WEIGHT * diag_m_bdry
+            l_swing[r_b1 : r_b1 + n_g, (t_len - 1) * n_g : t_len * n_g] = _BDRY_VEL_WEIGHT * diag_m_bdry
 
         l_swing_gram = l_swing.T @ l_swing
         w_m64 = (grid.M / torch.sum(grid.M)).to(torch.float64)
@@ -552,6 +562,8 @@ def compute_irl_dae_laplace_anchor(
     self_cal_iters: int = 8,
     bdry_inertia_cap: Optional[float] = None,
     cov_use_pass2_infl: bool = False,
+    cal_harmonic_floor: float = 0.0,
+    gn_refine_iters: int = 0,
 ) -> Tuple[Tensor, ...]:
     """2-pass Fast-Decoupled Resolvent Spectral-Fisher Local-GN Cauchy-IRLS Kirchhoff Laplace Smoother (zero hidden labels).
 
@@ -769,7 +781,7 @@ def compute_irl_dae_laplace_anchor(
                 reg2_4d[b_idx, t_idx_2d, :, t_idx_2d, :] = coi_pen.view(1, 1, n_g, n_g) + reg_b2.unsqueeze(1)
                 if zs_harmonic_weight > 0.0:
                     l_harm = _kron_sync_laplacian_f64(bar_d1_64, grid)
-                    hw = ((1.0 - w_cal) * float(zs_harmonic_weight)).view(bsz, 1, 1, 1, 1)
+                    hw = (torch.clamp(1.0 - w_cal, min=float(cal_harmonic_floor)) * float(zs_harmonic_weight)).view(bsz, 1, 1, 1, 1)
                     reg2_4d = reg2_4d + (hw / float(t_len)) * l_harm.view(bsz, 1, n_g, 1, n_g)
                 base_reg_mat_2 = reg2_4d.reshape(bsz, t_len * n_g, t_len * n_g)
 
@@ -814,6 +826,49 @@ def compute_irl_dae_laplace_anchor(
                         prev_d64 + gamma_hom.view(bsz, 1, 1) * (next_d64 - prev_d64), m64
                     )
                     swing_gram_w = prev_swing_gram_w + gamma_hom.view(bsz, 1, 1) * (swing_gram_w - prev_swing_gram_w)
+
+            # Pass 3: time-varying Gauss-Newton relinearization of the terminal PMU map at every step.
+            # Pass 2 linearizes at the window mean, so windows with large intra-window angle drift incur
+            # Taylor error that peaks at the window edges; per-step Jacobians remove this edge bias.
+            assert w_cal_init is not None
+            w_j3 = torch.ones_like(w_cal).view(bsz, 1, 1, 1)
+            prior_mat_3 = swing_gram_w + base_reg_mat_2
+            d_pass2_64 = curr_d64
+            last_step = torch.full((bsz,), float("inf"), device=device, dtype=torch.float64)
+            for _ in range(int(gn_refine_iters)):
+                d_coi3 = curr_d64 - deq64.view(1, 1, n_g)
+                y_3 = _compute_terminal_pmu_observables_f64(curr_d64.reshape(bsz * t_len, n_g), grid).reshape(bsz, t_len, n_b, n_ch)
+                pe_3 = electrical_power(curr_d64, grid.E.to(torch.float64), grid.G.to(torch.float64), grid.B.to(torch.float64))
+                res_3 = yc_use.to(torch.float64).reshape(bsz, t_len, n_ch * n_b) - y_3.reshape(bsz, t_len, n_ch * n_b)
+                j_t = _compute_terminal_pmu_jacobian_f64(curr_d64.reshape(bsz * t_len, n_g), grid).reshape(
+                    bsz, t_len, n_g, n_ch * n_b
+                )
+                j_t = (1.0 - w_j3) * j_y_t.view(1, 1, n_g, n_ch * n_b) + w_j3 * j_t
+                obs_3 = torch.einsum("btgn,btn,bthn->btgh", j_t, w_obs, j_t) / sy2_sq.view(bsz, 1, 1, 1)
+                y_dev_3 = res_3 + torch.einsum("btgn,btg->btn", j_t, d_coi3)
+                rhs_3 = torch.einsum("btgn,btn,btn->btg", j_t, w_obs, y_dev_3).reshape(bsz, t_len * n_g) / sy2_sq.unsqueeze(-1)
+                if n_int > 0 and w_jump is not None:
+                    lin_u_3 = (l_swing[: n_int * n_g] @ d_coi3.reshape(bsz, -1).T).T
+                    true_u_3 = (
+                        m_inv_dt * (d_coi3[:, 2:] - 2.0 * d_coi3[:, 1:-1] + d_coi3[:, :-2])
+                        + d_half64 * (d_coi3[:, 2:] - d_coi3[:, :-2])
+                        + dt * (pe_3[:, 1:-1].to(torch.float64) - pm64)
+                    ).reshape(bsz, n_int * n_g)
+                    nl_corr_3 = (w_cal.unsqueeze(-1) if _GN_NL_WCAL else 1.0) * (true_u_3 - lin_u_3)
+                    rhs_3 = rhs_3 - torch.einsum("rn,br->bn", l_swing[: n_int * n_g], w_jump * nl_corr_3) / (sigma_u ** 2)
+                lambda_3 = prior_mat_3.clone()
+                lambda_3_view = lambda_3.view(bsz, t_len, n_g, t_len, n_g)
+                lambda_3_view[b_idx, t_idx_2d, :, t_idx_2d, :] = lambda_3_view[b_idx, t_idx_2d, :, t_idx_2d, :] + obs_3
+                d_delta_3 = _spd_solve_f64(lambda_3, rhs_3.unsqueeze(-1)).squeeze(-1).reshape(bsz, t_len, n_g)
+                # Damped, trust-region-clamped GN step keeps weakly observable large grids from oscillating
+                step_3 = torch.clamp(_GN_DAMPING * (d_delta_3 - d_coi3), min=-_GN_STEP_CLAMP, max=_GN_STEP_CLAMP)
+                prev_3 = curr_d64
+                curr_d64 = to_coi_coordinates(deq64.view(1, 1, n_g) + d_coi3 + step_3, m64)
+                last_step = torch.amax(torch.abs(curr_d64 - prev_3), dim=(1, 2))  # COI-invariant step size
+            if int(gn_refine_iters) > 0:
+                # Keep the refinement only for windows whose GN iteration has contracted; others fall back to pass 2
+                conv_3 = (last_step < _GN_CONV_TOL).view(bsz, 1, 1)
+                curr_d64 = torch.where(conv_3, curr_d64, d_pass2_64)
 
             delta_anchor = curr_d64.to(dtype)
         else:
@@ -924,6 +979,8 @@ def compute_irl_dae_laplace_anchor(
                     self_cal_shift_deadzone=0.0,
                     bdry_inertia_cap=bdry_inertia_cap,
                     cov_use_pass2_infl=cov_use_pass2_infl,
+                    cal_harmonic_floor=cal_harmonic_floor,
+                    gn_refine_iters=gn_refine_iters,
                 )
                 da_list.append(da_b)
                 wa_list.append(wa_b)
@@ -1172,7 +1229,12 @@ def _parity_clean_pmu_windows(
 
     score = (boomerang + spatial_penalty + boundary_diff) / (cauchy_scale ** 2)
     gate = 1.0 / (1.0 + score)
-    y_cleaned = torch.where(mask > 0.5, ref_mid + gate * (y_pmu - ref_mid), torch.zeros_like(y_pmu))
+    if _PARITY_SHRINK:
+        y_cleaned = torch.where(mask > 0.5, ref_mid + gate * (y_pmu - ref_mid), torch.zeros_like(y_pmu))
+    else:
+        # Shrink only two-sided boomerang outliers; one-sided references lag fast valid motion.
+        y_shr = torch.where(both_sides > 0.5, ref_mid + gate * (y_pmu - ref_mid), y_pmu)
+        y_cleaned = torch.where(mask > 0.5, y_shr, torch.zeros_like(y_pmu))
     return y_cleaned, gate, kernel
 
 

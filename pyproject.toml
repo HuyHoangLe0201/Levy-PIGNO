@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "levy_pigno_dse"
-version = "0.16.0"
+version = "1.0.0"
 description = "Structure-Preserving Graph Neural Operators for Heavy-Tailed Dynamic State Estimation and Rare-Event Stability Assessment"
 readme = "README.md"
 license = {text = "MIT"}

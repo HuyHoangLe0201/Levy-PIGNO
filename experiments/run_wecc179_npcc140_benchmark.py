@@ -44,6 +44,7 @@ from levy_pigno_dse import (
     build_wecc179_29machine_grid,
     calibrate_kirchhoff_grid_label_free,
     electrical_power,
+    masked_pmu_spread_factor,
     simulate_sparse_pmu_windows,
     to_coi_coordinates,
 )
@@ -216,14 +217,14 @@ def _run_rare_event_comparison(
             methods_out[name] = {
                 "mean_p_est": round(mean_est, 6),
                 "p_est_std": round(p_std, 6),
-                "rel_rmse": round(rel_rmse, 4),
-                "rel_rmse_untruncated": round(rel_rmse_untrunc, 4),
+                "rel_rmse": round(rel_rmse, 6),
+                "rel_rmse_untruncated": round(rel_rmse_untrunc, 6),
                 "truncation_rate": round(sum(trunc_flags) / n_trials, 4),
-                "log10_rel_error": round(log10_err, 4),
-                "mean_abs_log10_ratio_per_trial": round(sum(log_errs) / n_trials, 4),
+                "log10_rel_error": round(log10_err, 6),
+                "mean_abs_log10_ratio_per_trial": round(sum(log_errs) / n_trials, 6),
                 "ess_over_128": (round(sum(ess_list) / n_trials, 2) if not any(math.isnan(e) for e in ess_list) else None),
                 "max_weight": round(max(wmax_list), 3),
-                "tau_w1_error_s": round(sum(w1_list) / len(w1_list), 4) if len(w1_list) > 0 else None,
+                "tau_w1_error_s": round(sum(w1_list) / len(w1_list), 6) if len(w1_list) > 0 else None,
                 "tau_w1_trials_used": len(w1_list),
                 "latency_ms": round(sum(lats) / n_trials, 2),
             }
@@ -265,12 +266,12 @@ def _run_rare_event_comparison(
             cv_variants[v_name] = {
                 "mean_p_est": round(mean_est, 6),
                 "p_est_std": round(p_std, 6),
-                "rel_rmse": round(rel_rmse, 4),
-                "rel_rmse_untruncated": round(rel_rmse_untrunc, 4),
+                "rel_rmse": round(rel_rmse, 6),
+                "rel_rmse_untruncated": round(rel_rmse_untrunc, 6),
                 "truncation_rate": round(sum(trunc_flags) / n_trials, 4),
-                "log10_rel_error": round(log10_err, 4),
+                "log10_rel_error": round(log10_err, 6),
                 "ess_over_128": round(sum(ess_l) / n_trials, 2),
-                "tau_w1_error_s": round(sum(w1_l) / len(w1_l), 4) if len(w1_l) > 0 else None,
+                "tau_w1_error_s": round(sum(w1_l) / len(w1_l), 6) if len(w1_l) > 0 else None,
             }
     finally:
         with torch.no_grad():
@@ -301,7 +302,7 @@ def main() -> None:
     t_start = time.perf_counter()
     torch.manual_seed(42)
 
-    # Train exact Kundur Levy-PIGNO v16 checkpoint (zero hidden labels)
+    # Train exact Kundur Levy-PIGNO checkpoint (zero hidden labels)
     grid4 = build_kundur_4machine_grid()
     obs_buses4 = (0, 2)
     sim_train4 = simulate_sparse_pmu_windows(
@@ -318,14 +319,14 @@ def main() -> None:
         mixture_nu=1.5, mixture_pi=0.85, dt_pmu=0.02, use_anchor=True,
         parity_tail_isometry=True, tail_isometry_radius=3.0,
         est_odd_translation_only=True, init_odd_translation_only=True,
-        laplace_active_p_weight=0.50, laplace_reactive_q_weight=0.0, laplace_cov_p_weight=0.045,
+        laplace_active_p_weight=0.50, laplace_reactive_q_weight=0.15, laplace_cov_p_weight=0.045,
         init_sigma_scale=1.00, laplace_pass2_sigma_y=0.0135,
         laplace_mismatch_infl_weight=1.0, laplace_residual_noise_floor=0.0135,
         laplace_spectral_pass2=True, laplace_pass2_cal_sigma_0=0.35, laplace_pass2_cal_fisher_ref=4.0,
         laplace_zs_harmonic_weight=2.50, laplace_equipartition_prior=True, laplace_homotopy_thresh=0.35,
         laplace_self_cal_shift_deadzone=0.22, laplace_self_cal_shift_scale=0.035,
         laplace_self_cal_dirichlet_weight=0.025, laplace_self_cal_reg_weight=0.005, laplace_self_cal_iters=8,
-        laplace_bdry_inertia_cap=13.5, init_excess_slope=7.4,
+        laplace_bdry_inertia_cap=13.5, init_excess_slope=22.0,
     )
     crit_v16 = LabelFreeVariationalSwingLoss(
         obs_nu=3.0, obs_scale=0.026, num_freqs_U=24, max_freq=180.0,
@@ -334,9 +335,9 @@ def main() -> None:
     )
     init_l, final_l = train_pigno(
         model_v16, crit_v16, sim_train4["y_pmu"], sim_train4["obs_mask"], grid4,
-        steps=26, batch_size=10, lr=3.2e-3, num_samples_S=4, obs_scale_target=0.026,
+        steps=40, batch_size=10, lr=3.2e-3, num_samples_S=4, obs_scale_target=0.026,
     )
-    print(f"[ANDES Benchmark] Kundur v16 trained ({init_l:.4f} -> {final_l:.4f}) in {time.perf_counter()-t_start:.1f}s", flush=True)
+    print(f"[ANDES Benchmark] Kundur Levy-PIGNO trained ({init_l:.4f} -> {final_l:.4f}) in {time.perf_counter()-t_start:.1f}s", flush=True)
 
     # Stage 1: WECC 179-bus (29-gen) Cross-Grid DSE Transfer & Adaptation under +-12% M, D + Dispatch Shift
     print("[ANDES Benchmark] Stage 1/2: WECC 179-bus DSE transfer & mismatch (6 methods)...", flush=True)
@@ -375,10 +376,13 @@ def main() -> None:
     model_w = copy.deepcopy(model_v16)
     model_w.encoder.laplace_zs_harmonic_weight = 2.50 / (k_ratio ** 2)
     model_w.encoder.laplace_active_p_weight = 0.50 / (k_ratio ** 2)
+    model_w.encoder.laplace_reactive_q_weight = 0.15 / (k_ratio ** 2)
     model_w.encoder.laplace_cov_p_weight = 0.045 / (k_ratio ** 2)
     model_w.encoder.laplace_self_cal_shift_deadzone = 0.0
     model_w.encoder.laplace_cov_use_pass2_infl = True
-    res_w_zs = evaluate_pigno(model_w, sim_test_w, wecc_mis, obs_gen_w, hid_gen_w, num_samples_S=256)
+    pmu_gen_buses_w = tuple(int(wecc.gen_buses[i].item()) for i in obs_gen_w)
+    c_w_zs = masked_pmu_spread_factor(model_w, sim_train_w["y_pmu"], sim_train_w["obs_mask"], wecc_mis, pmu_gen_buses_w)
+    res_w_zs = evaluate_pigno(model_w, sim_test_w, wecc_mis, obs_gen_w, hid_gen_w, num_samples_S=256, spread_scale=c_w_zs)
 
     wecc_cal = calibrate_kirchhoff_grid_label_free(
         sim_train_w["y_pmu"], sim_train_w["obs_mask"], wecc_mis,
@@ -396,7 +400,8 @@ def main() -> None:
         model_w, crit_w, sim_train_w["y_pmu"], sim_train_w["obs_mask"], wecc_cal,
         steps=12, batch_size=8, lr=4e-4, num_samples_S=6, obs_scale_target=obs_scale_w,
     )
-    res_w_ft = evaluate_pigno(model_w, sim_test_w, wecc_cal, obs_gen_w, hid_gen_w, num_samples_S=256)
+    c_w_ft = masked_pmu_spread_factor(model_w, sim_train_w["y_pmu"], sim_train_w["obs_mask"], wecc_cal, pmu_gen_buses_w)
+    res_w_ft = evaluate_pigno(model_w, sim_test_w, wecc_cal, obs_gen_w, hid_gen_w, num_samples_S=256, spread_scale=c_w_ft)
 
     deq_true_coi_w = to_coi_coordinates(wecc.delta_eq, wecc_mis.M)
     eq_hid_before = float(torch.sqrt(torch.mean((deq_mis_w[list(hid_gen_w)] - deq_true_coi_w[list(hid_gen_w)]) ** 2)).item())

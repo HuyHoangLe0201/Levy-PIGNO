@@ -69,7 +69,7 @@ def _build_model(grid: PowerGridParameters, mixture_pi: float = 0.85) -> LevyPIG
         est_odd_translation_only=True,
         init_odd_translation_only=True,
         laplace_active_p_weight=0.50,
-        laplace_reactive_q_weight=0.0,
+        laplace_reactive_q_weight=0.15,
         laplace_cov_p_weight=0.045,
         init_sigma_scale=1.00,
         laplace_pass2_sigma_y=0.0135,
@@ -87,7 +87,7 @@ def _build_model(grid: PowerGridParameters, mixture_pi: float = 0.85) -> LevyPIG
         laplace_self_cal_reg_weight=0.005,
         laplace_self_cal_iters=8,
         laplace_bdry_inertia_cap=13.5,
-        init_excess_slope=7.4,
+        init_excess_slope=22.0,
     )
 
 
@@ -286,7 +286,7 @@ def main() -> None:
         )
         train_pigno(
             m_levy, crit_k4, sim_train4["y_pmu"], sim_train4["obs_mask"], grid4,
-            steps=26, batch_size=10, lr=3.2e-3, num_samples_S=4, obs_scale_target=0.026,
+            steps=40, batch_size=10, lr=3.2e-3, num_samples_S=4, obs_scale_target=0.026,
         )
         rk_l = evaluate_pigno(m_levy, sim_test4, grid4, obs_buses4, hid_buses4, num_samples_S=256)
         ms_levy_k4.append(rk_l)
@@ -320,7 +320,7 @@ def main() -> None:
         )
         train_pigno(
             m_gauss, crit_g4, sim_train4["y_pmu"], sim_train4["obs_mask"], grid4,
-            steps=26, batch_size=10, lr=3.2e-3, num_samples_S=4, obs_scale_target=0.026, gaussian_base=False,
+            steps=40, batch_size=10, lr=3.2e-3, num_samples_S=4, obs_scale_target=0.026, gaussian_base=False,
         )
         rk_g = evaluate_pigno(m_gauss, sim_test4, grid4, obs_buses4, hid_buses4, num_samples_S=256)
         ms_gauss_k4.append(rk_g)
@@ -441,7 +441,7 @@ def main() -> None:
     )
     train_pigno(
         m_target39, crit_target39, sim_train39["y_pmu"], sim_train39["obs_mask"], grid39_cal,
-        steps=26, batch_size=8, lr=3.2e-3, num_samples_S=4, obs_scale_target=0.030,
+        steps=40, batch_size=8, lr=3.2e-3, num_samples_S=4, obs_scale_target=0.030,
     )
     res_target39 = evaluate_pigno(m_target39, sim_test39, grid39_cal, obs_gen39, hid_gen39, num_samples_S=256)
 
@@ -515,7 +515,7 @@ def main() -> None:
         m_base_ad, crit_sw, sim_train39["y_pmu"], sim_train39["obs_mask"], grid39_cal,
         steps=12, batch_size=8, lr=4e-4, num_samples_S=6, obs_scale_target=0.030,
     )
-    for sl in (5.0, 7.4, 9.0):
+    for sl in (5.0, 9.0, 22.0):
         m_sl = copy.deepcopy(m_base_ad)
         m_sl.init_excess_slope = sl
         r_sl = evaluate_pigno(m_sl, sim_test39, grid39_cal, obs_gen39, hid_gen39, num_samples_S=256)
