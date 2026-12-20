@@ -17,10 +17,10 @@ grid:
 
 stochastic_disturbance:
   levy_alpha: 1.45
-  brownian_sigma: 0.05
-  levy_gamma: 0.13
-  ibr_alpha: 1.5
-  ibr_gamma: 0.06
+  brownian_sigma: 0.030
+  levy_gamma: 0.055
+  ibr_alpha: 1.45
+  ibr_gamma: 0.05
   model_mismatch_inertia_pct: 0.12
   model_mismatch_damping_pct: 0.12
 
@@ -46,13 +46,13 @@ model:
   full_star_kirchhoff_parity_gate: true
   parity_boundary_weight: 0.25
   laplace_active_p_weight: 0.50
-  laplace_reactive_q_weight: 0.0
+  laplace_reactive_q_weight: 0.15
   laplace_cov_p_weight: 0.045
   laplace_pass2_sigma_y: 0.0135
   laplace_mismatch_infl_weight: 1.0
   laplace_residual_noise_floor: 0.0135
   laplace_spectral_pass2: true
-  laplace_pass2_cal_sigma_0: 0.75
+  laplace_pass2_cal_sigma_0: 0.35
   laplace_pass2_cal_fisher_ref: 4.0
   laplace_zs_harmonic_weight: 2.50
   laplace_equipartition_prior: true
@@ -63,7 +63,7 @@ model:
   laplace_self_cal_reg_weight: 0.005
   laplace_self_cal_iters: 8
   laplace_bdry_inertia_cap: 13.5
-  init_excess_slope: 7.4
+  init_excess_slope: 22.0
   channel_min_ibr_deinjection_veto: true
   algebraic_ibr_deinjection: true
   init_sigma_scale: 1.00
@@ -99,13 +99,13 @@ training:
     dynamic_refine: true
     dynamic_blend: 0.75
     deinject_ibr: true
-  adaptation_steps: 14
+  adaptation_steps: 12
   batch_size_windows: 8
   posterior_samples_S: 6
-  eval_samples_S: 24
+  eval_samples_S: 256
   ecf_num_freqs_U: 20
   ecf_max_freq: 180.0
-  learning_rate: 1.2e-3
+  learning_rate: 4.0e-4
   levy_head_lr_multiplier: 1.8
   student_t_obs_nu: 3.0
   student_t_obs_scale: 0.030
@@ -113,7 +113,7 @@ training:
   lambda_angle_kinematic: 5.0
   lambda_lk_batch: 35.0
   lambda_entropy: 1.0
-  lambda_correction_reg: 0.25
+  lambda_correction_reg: 2.0
   lambda_fut: 0.0
   blind_levy: true
   dyadic_ustat_lk: true
@@ -159,4 +159,4 @@ rare_event_is:
   tilted_nu: 1.35
   tilted_scale_multiplier: 1.5
   tilted_shift_step: 1.20
-  mc_ground_truth_samples: 24000
+  mc_ground_truth_samples: 120000

@@ -986,7 +986,7 @@ def main() -> None:
     torch.manual_seed(42)
 
     # ========================================================================
-    # Benchmark 1: Impulsive High-IBR Kundur 11-Bus (alpha=1.40, gamma=0.14)
+    # Benchmark 1: Impulsive High-IBR Kundur 11-Bus (alpha=1.40, gamma=0.055)
     # ========================================================================
     grid4 = build_kundur_4machine_grid()
     obs_buses4 = (0, 2)
@@ -1129,7 +1129,7 @@ def main() -> None:
     )
     res_mcc4 = _evaluate_ens(d_mcc, w_mcc, sim_test4["x_est_true"][..., 0], sim_test4["x_est_true"][..., 1], obs_buses4, hid_buses4, mcc_lat, coi_M=grid4.M)
 
-    # 7. Bootstrap Levy Particle Filter (Levy-PF-DAE, 64 particles)
+    # 7. Bootstrap Levy Particle Filter (Levy-PF-DAE, 256 particles)
     d_pf, w_pf = run_levy_pf_dae(sim_test4["y_pmu"], sim_test4["obs_mask"], grid4, dt=0.02, n_particles=256)
     pf_lat = _measure_single_window_ms(
         lambda: run_levy_pf_dae(sim_test4["y_pmu"][:1], sim_test4["obs_mask"][:1], grid4, dt=0.02, n_particles=256)
@@ -1256,7 +1256,7 @@ def main() -> None:
     res_39c_pf = _evaluate_ens(d_pf39c, w_pf39c, sim_test39["x_est_true"][..., 0], sim_test39["x_est_true"][..., 1], obs_gen39, hid_gen39, pf39_lat, coi_M=grid39_cal.M)
 
     # ========================================================================
-    # Benchmark 3: Rare-Event Scaling (6 Estimators at N=128 vs 24k MC GT)
+    # Benchmark 3: Rare-Event Scaling (6 Estimators at N=128 vs 120k MC GT)
     # ========================================================================
     print(f"[Benchmark] Stage 3/3: Rare-event IS scaling ({time.perf_counter()-t_start:.1f}s)...", flush=True)
     grid68 = build_ieee68_16machine_grid()

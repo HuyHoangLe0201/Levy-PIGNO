@@ -161,10 +161,21 @@ print(
    python experiments/run_reviewer_robustness_suite.py
    ```
 
+| Paper Artifact | Primary Script | Output File |
+| :--- | :--- | :--- |
+| Table III (Kundur 11-bus DSE), Fig. 4 | `experiments/run_kundur_ieee39_benchmark.py` | `results/kundur_ieee39_ablation.json` |
+| Table IV Panel A (IEEE 39-bus), Figs. 5(a,c), 6, 7 | `experiments/run_kundur_ieee39_benchmark.py` | `results/kundur_ieee39_ablation.json` |
+| Table IV Panel B (WECC 179-bus), Fig. 5(b) | `experiments/run_wecc179_npcc140_benchmark.py` | `results/wecc179_npcc140_benchmark.json` |
+| Table V (Rare-event IS), Fig. 9 | `experiments/run_kundur_ieee39_benchmark.py`, `experiments/run_wecc179_npcc140_benchmark.py` | `results/kundur_ieee39_ablation.json`, `results/wecc179_npcc140_benchmark.json` |
+| Table VI (Ablations & physical LoS validation) | `experiments/run_paper_ablations.py` | `results/paper_ablations.json` |
+| Fig. 8 (Lévy ID), multi-seed & placement checks | `experiments/run_reviewer_robustness_suite.py` | `results/reviewer_robustness_suite.json` |
+
 ## 8. Repository Structure
 
 ```text
 .
+├── .github/workflows/
+│   └── ci.yml                                # Automated pytest & smoke-test workflow
 ├── configs/
 │   ├── default.yaml                          # Kundur 11-bus default configuration
 │   └── ieee39_sparse_pmu.yaml                # IEEE 39-bus transfer configuration
@@ -183,6 +194,7 @@ print(
 │   └── tilted_rare_event_is.py               # CUEP BJP-IS & coherent rank-{1,2} union CV
 ├── tests/
 │   └── test_pigno_invariants.py              # 49 automated mathematical invariant tests
+├── CITATION.cff
 ├── LICENSE
 ├── pyproject.toml
 └── README.md

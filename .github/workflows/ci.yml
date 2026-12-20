@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run mathematical invariant test suite
+        run: pytest -q
+
+      - name: Run Quick Start smoke test
+        run: |
+          python -c "
+          import levy_pigno_dse as lp
+          grid = lp.build_kundur_4machine_grid()
+          sim = lp.simulate_sparse_pmu_windows(grid, num_windows=2, window_steps_K=12, forecast_steps_Kf=8, observed_buses=(0, 2), seed=42)
+          model = lp.LevyPIGNO(grid=grid, window_steps_K=12, forecast_steps_Kf=8, encoder_hidden_dim=36, coupling_hidden_dim=32)
+          out = model(sim['y_pmu'], sim['obs_mask'], grid, num_samples_S=8)
+          sampler = lp.CUEPBigJumpMixtureIS(coherent_double_union_cv=True)
+          risk = sampler.estimate_rare_event(model, grid, out['x_last_nodes'][0:1], out['h_nodes'][0:1], num_is_samples=64, seed=42)
+          assert 0.0 <= float(risk['p_instab_est']) <= 1.0
+          print('Smoke test OK:', float(risk['p_instab_est']))
+          "

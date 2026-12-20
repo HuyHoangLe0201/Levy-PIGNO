@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+title: "Levy-PIGNO: Structure-Preserving Graph Neural Operators for Dynamic State Estimation and Rare-Event Stability Assessment Under Heavy-Tailed Disturbances"
+message: "If you use this software or reproducibility suite in your research, please cite it using the metadata below."
+type: software
+authors:
+  - given-names: "Huy Hoang"
+    family-names: "Le"
+    email: "lhhoang@powermore.vn"
+  - given-names: "Guang"
+    family-names: "Lin"
+    email: "guanglin@purdue.edu"
+  - given-names: "Kim-Anh"
+    family-names: "Nguyen"
+    email: "nkanh@dut.udn.vn"
+repository-code: "https://github.com/HuyHoangLe0201/Levy-PIGNO"
+license: MIT
+version: "1.0.0"
+date-released: "2026-12-20"
+keywords:
+  - dynamic state estimation
+  - graph neural operator
+  - heavy-tailed disturbances
+  - importance sampling
+  - power system stability
+  - uncertainty quantification
