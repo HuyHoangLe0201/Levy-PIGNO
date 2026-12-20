@@ -1684,7 +1684,23 @@ def _build_grid_from_andes_case(
 
     n_b = int(ss.Bus.n)
     bus_map = {int(b): i for i, b in enumerate(ss.Bus.idx.v)}
-    y_lines_only = np.array(kvxopt.matrix(ss.Line.build_ybus()), dtype=np.complex128)
+    if hasattr(ss.Line, "build_ybus"):
+        y_lines_only = np.array(kvxopt.matrix(ss.Line.build_ybus()), dtype=np.complex128)
+    else:
+        # ANDES 1.9.x compatibility (Python 3.10): assemble line Y_bus directly from Line branch model.
+        ln = ss.Line
+        ysh = ln.u.v * (ln.g.v + 1j * ln.b.v) / 2.0
+        y1 = ln.u.v * (ln.g1.v + 1j * ln.b1.v)
+        y2 = ln.u.v * (ln.g2.v + 1j * ln.b2.v)
+        y12 = ln.u.v / (ln.r.v + 1j * ln.x.v)
+        m = ln.tap.v * np.exp(1j * ln.phi.v)
+        m2 = ln.tap.v ** 2
+        mconj = np.conj(m)
+        y_lines_only = np.zeros((n_b, n_b), dtype=np.complex128)
+        np.add.at(y_lines_only, (ln.a1.a, ln.a1.a), (y12 + y1 + ysh) / m2)
+        np.add.at(y_lines_only, (ln.a1.a, ln.a2.a), -y12 / mconj)
+        np.add.at(y_lines_only, (ln.a2.a, ln.a1.a), -y12 / m)
+        np.add.at(y_lines_only, (ln.a2.a, ln.a2.a), y12 + y2 + ysh)
 
     shunt_y = np.zeros(n_b, dtype=np.complex128)
     if ss.Shunt.n > 0:
